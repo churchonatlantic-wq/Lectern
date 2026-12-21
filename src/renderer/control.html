@@ -91,15 +91,21 @@
           </div>
           <div class="tabpane" data-pane="media" hidden>
             <div class="row">
-              <button class="btn small" id="mediaImport">Import media…</button>
-              <span class="hint" id="mediaHint">Drag onto a slide to change the background from there on, or onto a folder.</span>
+              <input id="mediaSearch" placeholder="Search media…" aria-label="Search media">
+              <button class="btn small primary" id="mediaImport" title="Import images or videos (Ctrl+I)">+ Import</button>
             </div>
-            <div class="row">
+            <div class="row media-bar">
               <select id="mediaFolderSel" class="sel folder-sel" aria-label="Media folder"></select>
               <button class="btn small ghost" data-newfolder="media" title="New folder">+ Folder</button>
               <button class="btn small ghost" data-folders="media" title="Rename or delete folders" aria-label="Manage media folders">⋯</button>
+              <button class="btn small ghost" id="mediaFoldToggle" title="Expand or collapse all media folders" aria-label="Expand or collapse all media folders">⇅</button>
+              <div class="seg" role="group" aria-label="Media view">
+                <button type="button" id="mediaViewGrid" data-mview="grid" aria-pressed="true" title="Card grid view">⊞</button>
+                <button type="button" id="mediaViewList" data-mview="list" aria-pressed="false" title="List view">☰</button>
+              </div>
             </div>
             <div class="mediagrid" id="mediaGrid"></div>
+            <div class="media-foot" id="mediaFoot">Drag onto a slide for background, or onto a folder to file.</div>
           </div>
         </div>
       </div>

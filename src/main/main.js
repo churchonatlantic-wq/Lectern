@@ -1,7 +1,8 @@
-const { app, BrowserWindow, ipcMain, dialog, protocol, net, screen, Menu, shell, session, safeStorage, clipboard, crashReporter } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, protocol, net, screen, Menu, shell, session, safeStorage, clipboard, crashReporter, nativeImage } = require('electron');
 const log = require('./log');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
 const { pathToFileURL } = require('url');
 const Slides = require('../common/slides');
 const bible = require('./bible');
@@ -59,6 +60,7 @@ function fullState() {
 }
 
 let broadcastQueued = false;
+let lastRenderKey = '';
 function broadcast() {
   if (broadcastQueued) return;
   broadcastQueued = true;
@@ -67,31 +69,41 @@ function broadcast() {
     const st = fullState();
     if (control && !control.isDestroyed()) control.webContents.send('state', st);
     const rs = Slides.buildRenderState(st);
-    outputs.broadcast('render', { rs, outputs: st.outputs });
+    const renderPayload = { rs, outputs: st.outputs };
+    const renderKey = JSON.stringify(renderPayload);
+    if (renderKey !== lastRenderKey) {
+      lastRenderKey = renderKey;
+      outputs.broadcast('render', renderPayload);
+    }
     sendAudioConfig();
   });
 }
 
-// ---------- audio window (NDI input audio) ----------
+// ---------- audio window (NDI input audio, created lazily only when needed) ----------
 function audioConfig() {
   const s = store.data.settings;
   return { device: s.audioDevice || '', inputs: (s.inputs || []).map((x) => ({ id: x.id, audio: !!x.audio, volume: x.volume == null ? 1 : x.volume })) };
 }
 let lastAudioCfg = '';
-function sendAudioConfig() {
-  const cfg = audioConfig();
-  const key = JSON.stringify(cfg);
-  if (key === lastAudioCfg || !audioWin || audioWin.isDestroyed()) return;
-  lastAudioCfg = key;
-  audioWin.webContents.send('audio/config', cfg);
-}
-function createAudioWindow() {
+function ensureAudioWindow() {
+  if (audioWin && !audioWin.isDestroyed()) return audioWin;
   audioWin = new BrowserWindow({
     show: false, width: 200, height: 100, skipTaskbar: true,
     webPreferences: { preload: path.join(__dirname, '..', 'preload', 'audio-preload.js'), contextIsolation: true, backgroundThrottling: false },
   });
   audioWin.loadFile(path.join(__dirname, '..', 'renderer', 'audio.html'));
   audioWin.webContents.on('render-process-gone', () => { lastAudioCfg = ''; setTimeout(() => { if (audioWin && !audioWin.isDestroyed()) audioWin.reload(); }, 1000); });
+  return audioWin;
+}
+function sendAudioConfig() {
+  const cfg = audioConfig();
+  const needsAudio = cfg.inputs.some((x) => x.audio);
+  if (!needsAudio && (!audioWin || audioWin.isDestroyed())) return;
+  if (needsAudio) ensureAudioWindow();
+  const key = JSON.stringify(cfg);
+  if (key === lastAudioCfg || !audioWin || audioWin.isDestroyed()) return;
+  lastAudioCfg = key;
+  audioWin.webContents.send('audio/config', cfg);
 }
 
 function changed({ persist = false, dirty = false } = {}) {
@@ -207,6 +219,7 @@ async function importMedia(paths) {
     fs.copyFileSync(f, path.join(store.mediaDir, name));
     added.push(name);
   }
+  store.invalidateMedia();
   changed();
   return added;
 }
@@ -310,6 +323,7 @@ async function importPowerPoint(file, mode, after) {
         fs.copyFileSync(src, path.join(store.mediaDir, name));
         slides.push(name);
       });
+      store.invalidateMedia();
       item = { type: 'deck', title: base, slides };
     } else {
       const src = await pptx.ensurePptx(file, tmp);
@@ -497,9 +511,9 @@ async function dispatch(type, p = {}) {
       const before = d.settings;
       d.settings = { ...before, ...p.patch, theme: { ...before.theme, ...(p.patch.theme || {}) }, prop: { ...before.prop, ...(p.patch.prop || {}) } };
       changed({ persist: true });
+      if ('ndiRuntimePath' in p.patch) { probeNdi(); await inputs.sync(); if (runtime.status.ndi && runtime.status.ndi.ok) inputs.startDiscovery(); }
       if ('ndiRuntimePath' in p.patch || 'ndiPrefix' in p.patch) await outputs.restartAllNdi();
       if ('remotePort' in p.patch || 'remotePin' in p.patch || 'remoteEnabled' in p.patch) startRemote();
-      if ('ndiRuntimePath' in p.patch) await inputs.sync();
       return true;
     }
 
@@ -509,9 +523,12 @@ async function dispatch(type, p = {}) {
       return added;
     }
     case 'media/remove': {
-      const f = path.join(store.mediaDir, path.basename(p.name));
+      const base = path.basename(p.name);
+      const f = path.join(store.mediaDir, base);
       if (fs.existsSync(f)) fs.unlinkSync(f);
-      if (d.settings.mediaFolder) delete d.settings.mediaFolder[path.basename(p.name)];
+      if (d.settings.mediaFolder) delete d.settings.mediaFolder[base];
+      store.invalidateMedia();
+      evictThumb(base);
       store.save();
       changed(); return true;
     }
@@ -627,7 +644,7 @@ async function dispatch(type, p = {}) {
     case 'usage/export': return exportUsage();
     case 'usage/clear': d.usage = []; changed({ persist: true }); return true;
     case 'app/openExternal': if (/^https:\/\//.test(p.url)) shell.openExternal(p.url); return true;
-    case 'app/retryNdi': await outputs.restartAllNdi(); return true;
+    case 'app/retryNdi': probeNdi(); await outputs.restartAllNdi(); if (runtime.status.ndi && runtime.status.ndi.ok) inputs.startDiscovery(); broadcast(); return true;
     default: throw new Error('Unknown action ' + type);
   }
 }
@@ -654,6 +671,45 @@ function probeNdi() {
     runtime.status.ndi = { ok: false, error: e.message };
     log.warn('NDI runtime not available: ' + e.message);
   }
+}
+
+// ---------- cached image thumbnails (320px wide) to avoid decoding full 4K images in the control UI ----------
+const thumbMem = new Map();
+let thumbDir = null;
+function thumbKey(name, stat) {
+  return crypto.createHash('sha1').update(name + '|' + stat.size + '|' + Math.floor(stat.mtimeMs)).digest('hex').slice(0, 16);
+}
+function evictThumb(name) {
+  for (const k of Array.from(thumbMem.keys())) if (k.startsWith(name + '|')) thumbMem.delete(k);
+}
+function getThumbBuffer(name) {
+  const src = path.join(store.mediaDir, name);
+  if (!fs.existsSync(src)) return null;
+  const stat = fs.statSync(src);
+  const memKey = name + '|' + stat.size + '|' + Math.floor(stat.mtimeMs);
+  if (thumbMem.has(memKey)) return thumbMem.get(memKey);
+  const file = thumbDir ? path.join(thumbDir, thumbKey(name, stat) + '.jpg') : null;
+  let buf = null;
+  if (file && fs.existsSync(file)) {
+    try { buf = fs.readFileSync(file); } catch { buf = null; }
+  }
+  if (!buf) {
+    try {
+      const img = nativeImage.createFromPath(src);
+      if (img && !img.isEmpty()) {
+        const sz = img.getSize();
+        const resized = sz.width > 320 ? img.resize({ width: 320, quality: 'good' }) : img;
+        buf = resized.toJPEG(80);
+        if (file && buf && buf.length) { try { fs.writeFileSync(file, buf); } catch { /* cache write optional */ } }
+      }
+    } catch { buf = null; }
+  }
+  if (buf && buf.length) {
+    if (thumbMem.size >= 200) thumbMem.delete(thumbMem.keys().next().value);
+    thumbMem.set(memKey, buf);
+    return buf;
+  }
+  return null;
 }
 
 function buildMenu() {
@@ -719,8 +775,8 @@ function buildMenu() {
 
 function createControl() {
   control = new BrowserWindow({
-    width: 1600, height: 960, minWidth: 1100, minHeight: 700, backgroundColor: '#0e1116', title: 'Lectern',
-    webPreferences: { preload: path.join(__dirname, '..', 'preload', 'control-preload.js'), contextIsolation: true, backgroundThrottling: false },
+    width: 1600, height: 960, minWidth: 1100, minHeight: 700, backgroundColor: '#0b0e13', title: 'Lectern',
+    webPreferences: { preload: path.join(__dirname, '..', 'preload', 'control-preload.js'), contextIsolation: true },
   });
   control.loadFile(path.join(__dirname, '..', 'renderer', 'control.html'));
   control.webContents.on('console-message', (_e, level, message, line, source) => {
@@ -741,10 +797,21 @@ function createControl() {
 }
 
 app.whenReady().then(async () => {
+  thumbDir = path.join(app.getPath('userData'), 'thumbs');
+  try { fs.mkdirSync(thumbDir, { recursive: true }); } catch { thumbDir = null; }
+
   protocol.handle('lectern', (req) => {
     const u = new URL(req.url);
-    if (u.hostname !== 'media') return new Response('Not found', { status: 404 });
     const name = path.basename(decodeURIComponent(u.pathname));
+    if (u.hostname === 'thumb') {
+      const buf = getThumbBuffer(name);
+      if (buf) return new Response(buf, { headers: { 'Content-Type': 'image/jpeg', 'Cache-Control': 'public, max-age=86400' } });
+      // Fall back to original image if thumbnail generation failed
+      const orig = path.join(store.mediaDir, name);
+      if (fs.existsSync(orig)) return net.fetch(pathToFileURL(orig).toString(), { headers: req.headers });
+      return new Response('Not found', { status: 404 });
+    }
+    if (u.hostname !== 'media') return new Response('Not found', { status: 404 });
     return net.fetch(pathToFileURL(path.join(store.mediaDir, name)).toString(), { headers: req.headers });
   });
 
@@ -758,6 +825,8 @@ app.whenReady().then(async () => {
     getOutputs: () => store.data.outputs,
     getSettings: () => store.data.settings,
     onStatus: (s) => { runtime.status.outputs = s; broadcast(); },
+    isNdiAvailable: () => !!(runtime.status.ndi && runtime.status.ndi.ok),
+    ndiError: () => (runtime.status.ndi && runtime.status.ndi.error) || 'NDI runtime not found.',
   });
   remote = new RemoteServer({ getState: () => ({ state: fullState(), slides: Slides }), dispatch });
 
@@ -812,9 +881,8 @@ app.whenReady().then(async () => {
 
   buildMenu();
   createControl();
-  createAudioWindow();
   startBridge();
-  inputs.startDiscovery();
+  if (runtime.status.ndi && runtime.status.ndi.ok) inputs.startDiscovery();
   inputs.sync();
   refreshDisplays();
   screen.on('display-added', () => { refreshDisplays(); outputs.runners.forEach((r) => r.cfg && r.cfg.display && r.restartDisplay()); });

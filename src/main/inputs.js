@@ -78,11 +78,15 @@ class InputManager {
         if (list.join('\n') !== this.sources.join('\n')) { this.sources = list; this.statusChanged(); }
       } catch (e) {
         if (this.error !== e.message) { this.error = e.message; log.warn('NDI source discovery: ' + e.message); this.statusChanged(); }
+        // Don't keep probing missing DLLs on the main thread every 3 seconds; restart when requested.
+        if (this.findTimer) { clearInterval(this.findTimer); this.findTimer = null; }
       }
     };
     poll();
-    this.findTimer = setInterval(poll, 3000);
-    this.findTimer.unref?.();
+    if (!this.error) {
+      this.findTimer = setInterval(poll, 4000);
+      this.findTimer.unref?.();
+    }
   }
 
   setPaused(paused) { this.paused = !!paused; return this.sync(); }

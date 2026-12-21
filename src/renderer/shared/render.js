@@ -6,16 +6,117 @@
   const nl2br = (s) => esc(s).replace(/\n/g, '<br>');
   const isVideo = (n) => /\.(mp4|mov|m4v|webm|mkv)$/i.test(n || '');
   const mediaUrl = (n) => 'lectern://media/' + encodeURIComponent(n);
+  const thumbUrl = (n) => 'lectern://thumb/' + encodeURIComponent(n);
 
-  function mediaHTML(name, { muted = true, still = false } = {}) {
+  // Extracts and caches a single 320x180 JPEG poster frame per video using at most 2 temporary
+  // decoders at a time, eliminating dozens of concurrent <video> decoders across previews & grids.
+  const VideoThumbs = (() => {
+    const cache = new Map();
+    const pending = new Set();
+    const queue = [];
+    let active = 0;
+    const MAX_CONCURRENT = 2;
+    let canvas = null;
+    let ctx = null;
+
+    function applyToDom(name, url) {
+      if (!url) return;
+      document.querySelectorAll('img[data-vthumb="' + CSS.escape(name) + '"]').forEach((img) => {
+        if (img.getAttribute('src') !== url) img.src = url;
+      });
+    }
+
+    function capture(name) {
+      active++;
+      const v = document.createElement('video');
+      v.muted = true;
+      v.playsInline = true;
+      v.preload = 'auto';
+      let done = false;
+      const finish = (url) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        v.onloadeddata = v.onseeked = v.onerror = null;
+        try { v.pause(); v.removeAttribute('src'); v.load(); } catch { /* ignore */ }
+        pending.delete(name);
+        if (url) {
+          cache.set(name, url);
+          applyToDom(name, url);
+        } else {
+          cache.set(name, '');
+        }
+        active--;
+        pump();
+      };
+      const drawFrame = () => {
+        try {
+          const vw = v.videoWidth || 320, vh = v.videoHeight || 180;
+          const tw = 320, th = Math.max(1, Math.round(tw * vh / vw));
+          if (!canvas) { canvas = document.createElement('canvas'); ctx = canvas.getContext('2d'); }
+          if (canvas.width !== tw || canvas.height !== th) { canvas.width = tw; canvas.height = th; }
+          ctx.drawImage(v, 0, 0, tw, th);
+          finish(canvas.toDataURL('image/jpeg', 0.78));
+        } catch { finish(''); }
+      };
+      v.onloadeddata = () => {
+        const target = v.duration && isFinite(v.duration) ? Math.min(1, v.duration * 0.15) : 0;
+        if (target > 0.05) {
+          v.onseeked = drawFrame;
+          try { v.currentTime = target; } catch { drawFrame(); }
+        } else drawFrame();
+      };
+      v.onerror = () => finish('');
+      const timer = setTimeout(() => finish(''), 6000);
+      v.src = mediaUrl(name);
+    }
+
+    function pump() {
+      while (active < MAX_CONCURRENT && queue.length) {
+        const name = queue.shift();
+        if (cache.has(name)) { pending.delete(name); continue; }
+        capture(name);
+      }
+    }
+
+    return {
+      get(name) { return cache.get(name) || ''; },
+      evict(name) { cache.delete(name); },
+      request(name) {
+        if (!name || cache.has(name) || pending.has(name)) return;
+        pending.add(name);
+        queue.push(name);
+        pump();
+      },
+      hydrate(root) {
+        if (!root || !root.querySelectorAll) return;
+        root.querySelectorAll('img[data-vthumb]').forEach((img) => {
+          const name = img.dataset.vthumb;
+          if (!name) return;
+          if (cache.has(name)) {
+            const url = cache.get(name);
+            if (url && img.getAttribute('src') !== url) img.src = url;
+          } else {
+            this.request(name);
+          }
+        });
+      },
+    };
+  })();
+
+  function mediaHTML(name, { muted = true, still = false, thumb = false } = {}) {
     if (!name) return '';
     if (name.startsWith('input:')) return '<canvas class="in-canvas" data-input="' + esc(name.slice(6)) + '" width="16" height="9"></canvas>';
     if (name.startsWith('preset:')) return '<div class="bg-preset bg-' + esc(name.slice(7)) + (still ? ' still' : '') + '"></div>';
     if (isVideo(name)) {
-      if (still) return '<video src="' + mediaUrl(name) + '#t=1" muted preload="metadata"></video>';
+      if (still) {
+        const cached = VideoThumbs.get(name);
+        return '<img class="vthumb" data-vthumb="' + esc(name) + '" src="' + esc(cached) + '" alt="" loading="lazy" decoding="async">';
+      }
       return '<video src="' + mediaUrl(name) + '" data-name="' + esc(name) + '" autoplay loop playsinline' + (muted ? ' muted' : '') + '></video>';
     }
-    return '<img src="' + mediaUrl(name) + '" alt="">';
+    const url = (thumb || still) ? thumbUrl(name) : mediaUrl(name);
+    return '<img src="' + url + '" alt=""' + (thumb || still ? ' loading="lazy" decoding="async"' : '') + '>';
   }
 
   function fmtDur(ms) {
@@ -129,11 +230,34 @@
       '</div>';
   }
 
+  // Shared ticker for surfaces that actually display dynamic clocks, countdowns, or lobby loops.
+  // Static slide previews register zero timers.
+  const SurfaceTicker = (() => {
+    const fast = new Set();
+    const slow = new Set();
+    let fastId = null, slowId = null;
+    function sync() {
+      if (fast.size && !fastId) fastId = setInterval(() => fast.forEach((s) => !s.paused && s.tick()), 250);
+      else if (!fast.size && fastId) { clearInterval(fastId); fastId = null; }
+      if (slow.size && !slowId) slowId = setInterval(() => slow.forEach((s) => !s.paused && s.tick()), 1000);
+      else if (!slow.size && slowId) { clearInterval(slowId); slowId = null; }
+    }
+    return {
+      set(surface, active) {
+        const set = surface.preview ? slow : fast;
+        if (active) set.add(surface); else set.delete(surface);
+        sync();
+      },
+      remove(surface) { fast.delete(surface); slow.delete(surface); sync(); },
+    };
+  })();
+
   class Surface {
     constructor(root, opts = {}) {
       this.root = root;
       this.transitions = opts.transitions !== false;
       this.preview = !!opts.preview;
+      this.paused = false;
       root.classList.add('surface');
       root.innerHTML = ['media', 'fg', 'slide', 'props', 'msg', 'stage'].map((n) => '<div class="L L-' + n + '"></div>').join('');
       this.el = {};
@@ -142,10 +266,19 @@
       this.rs = null;
       this.cfg = null;
       this.lobbyKey = null;
-      this.timerId = setInterval(() => this.tick(), this.preview ? 1000 : 250);
     }
 
-    destroy() { clearInterval(this.timerId); }
+    destroy() { SurfaceTicker.remove(this); }
+
+    setPaused(paused) {
+      const next = !!paused;
+      if (this.paused === next) return;
+      this.paused = next;
+      this.root.classList.toggle('paused', next);
+      this.root.querySelectorAll('video').forEach((v) => {
+        if (next) v.pause(); else v.play().catch(() => {});
+      });
+    }
 
     setLayer(name, key, html, transition) {
       if (this.keys[name] === key) return;
@@ -169,6 +302,7 @@
         host.innerHTML = '<div class="pane">' + html + '</div>';
         this.fit(host.firstElementChild);
       }
+      if (this.preview && html && html.includes('data-vthumb')) VideoThumbs.hydrate(host);
     }
 
     fit(pane) {
@@ -188,7 +322,7 @@
       this.cfg = cfg;
       const look = cfg.look || 'main';
       const r = this.root;
-      r.className = 'surface look-' + look + (cfg.alpha ? ' alpha' : '') + (this.preview ? ' preview' : '');
+      r.className = 'surface look-' + look + (cfg.alpha ? ' alpha' : '') + (this.preview ? ' preview' : '') + (this.paused ? ' paused' : '');
       const th = rs.theme || {};
       r.style.setProperty('--font', th.fontFamily || 'sans-serif');
       r.style.setProperty('--color', th.textColor || '#fff');
@@ -200,10 +334,10 @@
       const showMedia = look === 'main' || look === 'clean' || look === 'lobby';
       const bg = look === 'lobby' ? (rs.background || null) : (showMedia && L.media ? rs.background : null);
       const muted = !(cfg.audio && !this.preview);
-      this.setLayer('media', 'm:' + bg + ':' + muted, mediaHTML(bg, { muted, still: this.preview }), true);
+      this.setLayer('media', 'm:' + bg + ':' + muted, mediaHTML(bg, { muted, still: this.preview, thumb: this.preview }), true);
 
       const fg = (look === 'main' || look === 'clean') && L.slide ? rs.foreground : null;
-      this.setLayer('fg', 'f:' + fg + ':' + muted, mediaHTML(fg, { muted, still: this.preview }), true);
+      this.setLayer('fg', 'f:' + fg + ':' + muted, mediaHTML(fg, { muted, still: this.preview, thumb: this.preview }), true);
 
       if (look === 'lobby') {
         this.lobbyKey = null;
@@ -225,6 +359,10 @@
       const stage = look === 'stage' ? stageHTML(rs) : '';
       this.setLayer('stage', 's:' + stage.replace(/data-clock>[^<]*/, '').replace(/data-timer[^>]*>[^<]*/, ''), stage, false);
       this.applyMedia();
+
+      const needsTick = look === 'stage' || look === 'lobby' || !!(L.slide && rs.slide && rs.slide.kind === 'countdown');
+      SurfaceTicker.set(this, needsTick);
+
       if (window.LecternInputHub) window.LecternInputHub.refresh();
     }
 
@@ -253,6 +391,7 @@
         for (const el of [v, comp]) {
           if (el && el.setSinkId && (el.sinkId || '') !== sink && wantsAudio) el.setSinkId(sink).catch(() => {});
         }
+        if (this.paused) v.pause();
       });
     }
 
@@ -270,11 +409,21 @@
 
     tick() {
       const r = this.root;
-      r.querySelectorAll('[data-countdown]').forEach((el) => { el.textContent = fmtDur(untilTime(el.dataset.countdown)); });
-      r.querySelectorAll('[data-clock]').forEach((el) => { el.textContent = clockText(); });
+      r.querySelectorAll('[data-countdown]').forEach((el) => {
+        const txt = fmtDur(untilTime(el.dataset.countdown));
+        if (el.textContent !== txt) el.textContent = txt;
+      });
+      r.querySelectorAll('[data-clock]').forEach((el) => {
+        const txt = clockText();
+        if (el.textContent !== txt) el.textContent = txt;
+      });
       if (this.rs) {
         const t = timerRemaining(this.rs.timer);
-        r.querySelectorAll('[data-timer]').forEach((el) => { el.textContent = fmtDur(t); el.classList.toggle('over', t < 0); });
+        const txt = fmtDur(t);
+        r.querySelectorAll('[data-timer]').forEach((el) => {
+          if (el.textContent !== txt) el.textContent = txt;
+          el.classList.toggle('over', t < 0);
+        });
       }
       this.tickLobby();
     }
@@ -309,5 +458,5 @@
   };
   window.LecternInputHub = InputHub;
 
-  window.LecternRender = { Surface, esc, nl2br, fmtDur, untilTime, timerRemaining, mediaHTML, mediaUrl, isVideo, layoutHTML, slideHTML };
+  window.LecternRender = { Surface, VideoThumbs, esc, nl2br, fmtDur, untilTime, timerRemaining, mediaHTML, mediaUrl, thumbUrl, isVideo, layoutHTML, slideHTML };
 })();

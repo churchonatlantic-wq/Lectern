@@ -3,7 +3,7 @@
    The layout is remembered on this computer; View > Reset Panel Layout restores it. */
 (function () {
   const KEY = 'lectern.layout.v1';
-  const DEFAULTS = { lw: 290, rw: 360, oh: 110, left: false, right: false, panels: { order: { h: 300 }, chat: { collapsed: true }, inputs: { h: 220 } } };
+  const DEFAULTS = { lw: 316, rw: 360, oh: 112, left: false, right: false, panels: { order: { h: 290 }, chat: { collapsed: true }, inputs: { h: 220 } } };
   let L;
   try { L = { ...DEFAULTS, ...JSON.parse(localStorage.getItem(KEY) || '{}') }; } catch { L = { ...DEFAULTS }; }
   L.panels = { ...DEFAULTS.panels, ...(L.panels || {}) };

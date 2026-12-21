@@ -109,6 +109,9 @@ class Store {
       this.data.outputs = def.map((o, i) => ({ ...o, ...((saved && saved.outputs && saved.outputs[i]) || {}), id: i + 1 }));
     }
     this.timer = null;
+    this._mediaCache = null;
+    this._mediaMtime = -1;
+    this._mediaCheckedAt = 0;
     if (!saved) this.flush();
   }
   save() {
@@ -121,10 +124,22 @@ class Store {
     fs.writeFileSync(tmp, JSON.stringify(this.data, null, 1));
     fs.renameSync(tmp, this.file);
   }
+  invalidateMedia() {
+    this._mediaCache = null;
+    this._mediaMtime = -1;
+    this._mediaCheckedAt = 0;
+  }
   listMedia() {
+    const now = Date.now();
+    if (this._mediaCache && now - this._mediaCheckedAt < 2500) return this._mediaCache;
     try {
-      return fs.readdirSync(this.mediaDir).filter((f) => /\.(png|jpe?g|gif|webp|bmp|mp4|mov|m4v|webm|mkv)$/i.test(f)).sort();
-    } catch { return []; }
+      const st = fs.statSync(this.mediaDir);
+      this._mediaCheckedAt = now;
+      if (this._mediaCache && st.mtimeMs === this._mediaMtime) return this._mediaCache;
+      this._mediaMtime = st.mtimeMs;
+      this._mediaCache = fs.readdirSync(this.mediaDir).filter((f) => /\.(png|jpe?g|gif|webp|bmp|mp4|mov|m4v|webm|mkv)$/i.test(f)).sort();
+      return this._mediaCache;
+    } catch { return this._mediaCache || []; }
   }
 }
 

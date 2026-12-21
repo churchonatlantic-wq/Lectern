@@ -103,9 +103,13 @@
   let thumbSurfaces = [];
 
   // ---------- render: service order ----------
+  let orderKey = '';
   function renderOrder() {
     const list = items();
     const ul = $('order');
+    const key = JSON.stringify([list, sel, st.live.itemId, st.library.songs.map((s) => [s.id, s.title, s.lyrics.length, s.arrangement])]);
+    if (key === orderKey) return;
+    orderKey = key;
     if (!list.length) { ul.innerHTML = '<li class="empty">No items yet. Use + Add.</li>'; return; }
     let inSection = null;
     ul.innerHTML = list.map((it, idx) => {
@@ -262,19 +266,24 @@
   $('editItem').addEventListener('click', () => editItem(findItem(sel)));
 
   // ---------- render: monitors ----------
-  function renderMonitors() {
-    const rs = S.buildRenderState(st);
+  const isCollapsed = (id) => !!(window.LecternLayout && window.LecternLayout.isCollapsed(id));
+  function syncMonitorPause() {
+    pgm.setPaused(document.hidden || isCollapsed('live'));
+  }
+  function renderMonitors(rs) {
+    if (!rs) rs = S.buildRenderState(st);
     const mainCfg = { look: 'main', fontScale: (st.outputs[0] && st.outputs[0].look === 'main' && st.outputs[0].fontScale) || 1, showProps: true, showMessages: true };
-    pgm.update(rs, mainCfg);
+    syncMonitorPause();
+    if (!isCollapsed('live')) pgm.update(rs, mainCfg);
     $('liveLabel').textContent = rs.slide ? rs.itemTitle + ' · ' + rs.slide.group : 'Nothing live';
     const np = nextPos(st);
     if (np) {
       const ns = { ...st, live: np, layers: { ...st.layers, slide: true } };
       const nrs = S.buildRenderState(ns);
-      pvw.update(nrs, { ...mainCfg, showMessages: false });
+      if (!isCollapsed('next')) pvw.update(nrs, { ...mainCfg, showMessages: false });
       $('nextLabel').textContent = nrs.itemTitle + ' · ' + (nrs.slide ? nrs.slide.group : '');
     } else {
-      pvw.update({ ...rs, slide: null, slideKey: 'end', foreground: null }, mainCfg);
+      if (!isCollapsed('next')) pvw.update({ ...rs, slide: null, slideKey: 'end', foreground: null }, mainCfg);
       $('nextLabel').textContent = 'End of service';
     }
     document.querySelectorAll('.clr[data-clear]').forEach((b) => b.classList.toggle('off', !st.layers[b.dataset.clear]));
@@ -306,8 +315,9 @@
     if (cfg) editOutput(Number(cfg.dataset.cfg));
   });
 
-  function renderOutputs() {
-    const rs = S.buildRenderState(st);
+  function renderOutputs(rs) {
+    if (!rs) rs = S.buildRenderState(st);
+    const outsCollapsed = isCollapsed('outputs');
     const statuses = (st.status && st.status.outputs) || [];
     document.querySelectorAll('.out').forEach((card, i) => {
       const o = st.outputs[i];
@@ -331,7 +341,10 @@
         pill = parts.join(' ');
       }
       card.querySelector('.st').innerHTML = pill + ' <span class="mono">' + o.width + '×' + o.height + ' ' + o.fps + '</span>';
-      if (outSurfaces[i]) outSurfaces[i].update(rs, o);
+      if (outSurfaces[i]) {
+        outSurfaces[i].setPaused(outsCollapsed || !o.enabled);
+        if (!outsCollapsed && o.enabled) outSurfaces[i].update(rs, o);
+      }
     });
     const n = st.status && st.status.ndi;
     $('ndiInfo').textContent = n ? (n.ok ? 'NDI ' + (n.version || '') : 'NDI runtime not found') + (st.status.remote && st.status.remote.urls && st.status.remote.urls[0] ? ' · Remote: ' + st.status.remote.urls[0] + ' (PIN ' + st.settings.remotePin + ')' : '') : '';
@@ -425,10 +438,14 @@
     act('folder/assign', { kind, items: [id], folder: h.dataset.foldName || null }).then(() => toast('Moved to ' + (h.dataset.foldName || 'Unfiled')));
   });
 
+  let songsKey = '';
   function renderSongs() {
     fillFolderSelect($('songFolder'), 'songs');
     const q = $('songSearch').value.trim().toLowerCase();
     const filter = $('songFolder').value;
+    const key = JSON.stringify([st.library.songs, q, filter, folderList('songs'), Array.from(closedFolders).filter((x) => x.startsWith('songs:'))]);
+    if (key === songsKey) return;
+    songsKey = key;
     const songs = st.library.songs.slice().sort((a, b) => a.title.localeCompare(b.title))
       .filter((s) => !q || s.title.toLowerCase().includes(q) || (s.author || '').toLowerCase().includes(q) || (s.lyrics || '').toLowerCase().includes(q))
       .filter((s) => filter === '*' || (s.folder || '') === filter);
@@ -559,34 +576,99 @@
   $('bibleRef').addEventListener('keydown', (e) => { if (e.key === 'Enter') addBible(); });
 
   // ---------- library: media ----------
+  const MEDIA_VIEW_KEY = 'lectern.media.view';
+  let mediaView = 'grid';
+  try { const saved = localStorage.getItem(MEDIA_VIEW_KEY); if (saved === 'list' || saved === 'grid') mediaView = saved; } catch { /* ignore */ }
+  let selectedMedia = null;
+
+  function syncMediaViewButtons() {
+    $('mediaGrid').classList.toggle('list-view', mediaView === 'list');
+    document.querySelectorAll('[data-mview]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.mview === mediaView)));
+  }
+  syncMediaViewButtons();
+  document.querySelectorAll('[data-mview]').forEach((b) => b.addEventListener('click', () => {
+    mediaView = b.dataset.mview;
+    try { localStorage.setItem(MEDIA_VIEW_KEY, mediaView); } catch { /* ignore */ }
+    syncMediaViewButtons();
+    $('mediaGrid').dataset.key = '';
+    renderMedia();
+  }));
+
+  function mediaCardHTML({ v, l, folder }, opts) {
+    const isPreset = v.startsWith('preset:');
+    const video = R.isVideo(v);
+    const isDef = v === st.settings.defaultBackground;
+    const isSel = v === selectedMedia;
+    const label = l.replace(/^preset:/, '');
+    const kindTag = isPreset ? 'BG' : video ? 'VID' : 'IMG';
+    const spd = opts[v] && opts[v].speed !== 1 ? '<b class="speed">' + opts[v].speed + '×</b>' : '';
+    const quick = '<span class="mquick">' +
+      '<button type="button" class="mq" data-mquick="bg" title="Use as background for selected item">BG</button>' +
+      (!isPreset ? '<button type="button" class="mq primary" data-mquick="add" title="Add to service order">+</button>' : '') +
+      '</span>';
+    const sub = isPreset ? 'Built-in' : (video ? 'Video' : 'Image') + (isDef ? ' · Default' : '') + (folder ? ' · ' + folder : '');
+    return '<div class="mthumb' + (isDef ? ' default' : '') + (isSel ? ' sel' : '') + '" role="button" tabindex="0" data-media="' + esc(v) + '" draggable="true" title="' + esc(label) + ' — click for options, drag onto a slide or folder">' +
+      '<div class="mthumb-pv">' + R.mediaHTML(v, { still: true, thumb: true }) +
+      '<span class="mkind' + (video ? ' vid' : '') + '">' + kindTag + '</span>' + spd +
+      (isDef ? '<span class="mdef" title="Service default background">★</span>' : '') +
+      (mediaView === 'grid' ? quick : '') + '</div>' +
+      '<div class="mthumb-info"><span class="mthumb-name">' + esc(label) + '</span>' +
+      (mediaView === 'list' ? '<span class="mthumb-sub">' + esc(sub) + '</span>' : '') + '</div>' +
+      (mediaView === 'list' ? quick : '') + '</div>';
+  }
+
   function renderMedia() {
     fillFolderSelect($('mediaFolderSel'), 'media');
     const filter = $('mediaFolderSel').value;
+    const q = ($('mediaSearch').value || '').trim().toLowerCase();
     const map = st.settings.mediaFolder || {};
     const folders = folderList('media');
     const folderOf = (m) => (map[m] && folders.includes(map[m]) ? map[m] : '');
-    const key = JSON.stringify([st.media, st.settings.defaultBackground, st.service.mediaOptions, filter, map, folders]);
+    const closedKey = Array.from(closedFolders).filter((x) => x.startsWith('media:')).sort();
+    const key = JSON.stringify([st.media, st.settings.defaultBackground, st.service.mediaOptions, filter, q, map, folders, mediaView, selectedMedia, closedKey]);
     if ($('mediaGrid').dataset.key === key) return;
     $('mediaGrid').dataset.key = key;
     const opts = st.service.mediaOptions || {};
-    const thumb = ({ v, l }) => '<button class="mthumb' + (v === st.settings.defaultBackground ? ' default' : '') + '" data-media="' + esc(v) + '" draggable="true" title="' + esc(l) + ' · drag onto a slide or a folder">' +
-      R.mediaHTML(v, { still: true }) + (opts[v] && opts[v].speed !== 1 ? '<b class="speed">' + opts[v].speed + '×</b>' : '') + '<span>' + esc(l.replace(/^preset:/, '')) + '</span></button>';
-    const files = st.media.map((m) => ({ v: m, l: m }));
+    const files = st.media.map((m) => ({ v: m, l: m, folder: folderOf(m) }))
+      .filter((x) => !q || x.l.toLowerCase().includes(q) || x.folder.toLowerCase().includes(q));
+    const presets = PRESETS.map(([v, l]) => ({ v, l, folder: '' }))
+      .filter((x) => !q || x.l.toLowerCase().includes(q));
     let html = '';
-    if (filter !== '*') html = files.filter((x) => folderOf(x.v) === filter).map(thumb).join('') || '<div class="empty" style="grid-column:1/-1">No media in this folder.</div>';
-    else {
-      const ph = folderHeader('media', '*presets', PRESETS.length, false, 'Built-in backgrounds');
-      html += ph.html('div') + (ph.closed ? '' : PRESETS.map(([v, l]) => thumb({ v, l })).join(''));
-      for (const f of folders.concat([''])) {
-        const inF = files.filter((x) => folderOf(x.v) === f);
-        if (!inF.length && f === '') continue;
-        const h = folderHeader('media', f, inF.length, true);
-        html += h.html('div') + (h.closed ? '' : inF.map(thumb).join(''));
+    let shownCount = 0;
+    if (filter !== '*') {
+      const inF = files.filter((x) => x.folder === filter);
+      shownCount = inF.length;
+      html = inF.map((x) => mediaCardHTML(x, opts)).join('') || '<div class="empty" style="grid-column:1/-1">' + (q ? 'No media matches “' + esc(q) + '”.' : 'No media in this folder.') + '</div>';
+    } else {
+      if (presets.length) {
+        const ph = folderHeader('media', '*presets', presets.length, false, 'Built-in backgrounds');
+        html += ph.html('div') + (ph.closed && !q ? '' : presets.map((x) => mediaCardHTML(x, opts)).join(''));
       }
+      for (const f of folders.concat([''])) {
+        const inF = files.filter((x) => x.folder === f);
+        if (!inF.length && (q || f === '')) continue;
+        shownCount += inF.length;
+        const h = folderHeader('media', f, inF.length, true);
+        html += h.html('div') + (h.closed && !q ? '' : inF.map((x) => mediaCardHTML(x, opts)).join(''));
+      }
+      if (!html) html = '<div class="empty" style="grid-column:1/-1">No media matches “' + esc(q) + '”.</div>';
     }
     $('mediaGrid').innerHTML = html;
+    $('mediaFoot').textContent = st.media.length + ' file' + (st.media.length === 1 ? '' : 's') + (q ? ' (' + shownCount + ' shown)' : '') + ' · Drag onto a slide or folder';
+    const mediaPane = document.querySelector('.tabpane[data-pane="media"]');
+    if (mediaPane && !mediaPane.hidden) R.VideoThumbs.hydrate($('mediaGrid'));
   }
+
+  $('mediaSearch').addEventListener('input', renderMedia);
   $('mediaFolderSel').addEventListener('change', () => { $('mediaGrid').dataset.key = ''; renderMedia(); });
+  $('mediaFoldToggle').addEventListener('click', () => {
+    const keys = ['media:*presets', 'media:', ...folderList('media').map((f) => 'media:' + f)];
+    const anyClosed = keys.some((k) => closedFolders.has(k));
+    keys.forEach((k) => { if (anyClosed) closedFolders.delete(k); else closedFolders.add(k); });
+    saveFolds();
+    $('mediaGrid').dataset.key = '';
+    renderMedia();
+  });
   $('mediaImport').addEventListener('click', async () => {
     const f = $('mediaFolderSel').value;
     const added = await act('media/import', { folder: f && f !== '*' ? f : undefined });
@@ -598,10 +680,8 @@
     e.dataTransfer.setData('application/x-lectern-bg', b.dataset.media);
     e.dataTransfer.effectAllowed = 'copy';
   });
-  $('mediaGrid').addEventListener('click', (e) => {
-    const b = e.target.closest('[data-media]');
-    if (!b) return;
-    const name = b.dataset.media;
+
+  function openMediaDialog(name) {
     const it = findItem(sel);
     const isPreset = name.startsWith('preset:');
     const video = R.isVideo(name);
@@ -610,7 +690,7 @@
     const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
     openDialog({
       title: name.replace(/^preset:/, ''),
-      body: '<div class="frame" style="border-radius:6px"><div>' + R.mediaHTML(name, { muted: true }) + '</div></div>' +
+      body: '<div class="frame" style="border-radius:8px"><div>' + R.mediaHTML(name, { muted: true }) + '</div></div>' +
         (video ? '<div class="section-title">Playback</div><div class="fields">' +
           '<label class="field"><span>Speed</span><select id="mdSpeed">' + SPEEDS.map((x) => '<option value="' + x + '"' + (x === speed ? ' selected' : '') + '>' + (x === 1 ? '100% (normal)' : Math.round(x * 100) + '%') + '</option>').join('') +
           (SPEEDS.includes(speed) ? '' : '<option value="' + speed + '" selected>' + Math.round(speed * 100) + '%</option>') + '</select></label>' +
@@ -628,18 +708,49 @@
         body.querySelector('#mdReset').addEventListener('click', () => { body.querySelector('#mdSpeed').value = '1'; body.querySelector('#mdAudio').value = 'follow'; save(); });
       },
       buttons: [
-        ...(!isPreset ? [{ label: 'Delete', cls: 'danger', onClick: () => act('media/remove', { name }) }] : []),
-        { label: 'Use as service default', cls: 'ghost', onClick: () => act('settings/update', { patch: { defaultBackground: name } }) },
-        ...(it && it.type !== 'media' ? [{ label: 'Background for “' + titleOf(it).slice(0, 18) + '”', cls: 'ghost', onClick: () => act('item/update', { id: it.id, patch: { background: name } }) }] : []),
+        ...(!isPreset ? [{ label: 'Delete', cls: 'danger left', onClick: () => { R.VideoThumbs.evict(name); return act('media/remove', { name }); } }] : []),
+        ...(!isPreset ? [{ label: 'Show in folder', cls: 'ghost', onClick: () => { act('media/reveal', { name }); return false; } }] : []),
+        { label: 'Service default', cls: 'ghost', onClick: () => act('settings/update', { patch: { defaultBackground: name } }) },
+        ...(it && it.type !== 'media' ? [{ label: 'BG for “' + titleOf(it).slice(0, 16) + '”', cls: 'ghost', onClick: () => act('item/update', { id: it.id, patch: { background: name } }) }] : []),
         ...(!isPreset ? [{ label: 'Add to service', cls: 'primary', onClick: () => addItem({ type: 'media', media: name }) }] : []),
       ],
     });
+  }
+
+  $('mediaGrid').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-media]');
+    if (!b) return;
+    const name = b.dataset.media;
+    selectedMedia = name;
+    document.querySelectorAll('#mediaGrid .mthumb.sel').forEach((x) => x.classList.remove('sel'));
+    b.classList.add('sel');
+    const q = e.target.closest('[data-mquick]');
+    if (q) {
+      e.stopPropagation();
+      if (q.dataset.mquick === 'add') { addItem({ type: 'media', media: name }); return; }
+      if (q.dataset.mquick === 'bg') {
+        const it = findItem(sel);
+        if (!it || it.type === 'media') { toast('Select a song, scripture or text item first, or drag onto a slide.', true); return; }
+        act('item/update', { id: it.id, patch: { background: name } }).then(() => toast('Background set for “' + titleOf(it) + '”'));
+        return;
+      }
+    }
+    openMediaDialog(name);
+  });
+  $('mediaGrid').addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const b = e.target.closest('[data-media]');
+    if (!b || e.target.closest('button')) return;
+    e.preventDefault();
+    selectedMedia = b.dataset.media;
+    openMediaDialog(b.dataset.media);
   });
 
   // ---------- tabs ----------
   function showTab(name) {
     document.querySelectorAll('.tabs [data-tab]').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.tab === name)));
     document.querySelectorAll('.tabpane').forEach((p) => { p.hidden = p.dataset.pane !== name; });
+    if (name === 'media') R.VideoThumbs.hydrate($('mediaGrid'));
   }
   document.querySelectorAll('.tabs [data-tab]').forEach((b) => b.addEventListener('click', () => showTab(b.dataset.tab)));
 
@@ -687,11 +798,35 @@
       openDialog({ title: 'No media yet', body: '<p>Import images or videos first. They are copied into Lectern’s media library.</p>', buttons: [{ label: 'Cancel', cls: 'ghost' }, { label: 'Import media…', cls: 'primary', onClick: async () => { const added = await act('media/import'); if (added && added[0]) onPick(added[0]); } }] });
       return;
     }
+    const folders = folderList('media');
+    const map = st.settings.mediaFolder || {};
+    const folderOf = (m) => (map[m] && folders.includes(map[m]) ? map[m] : '');
     openDialog({
       title: 'Choose media',
-      body: '<div class="mediagrid" style="grid-template-columns:repeat(auto-fill,minmax(140px,1fr))">' + st.media.map((m) => '<button class="mthumb" data-pm="' + esc(m) + '">' + R.mediaHTML(m, { still: true }) + '<span>' + esc(m) + '</span></button>').join('') + '</div>',
-      buttons: [{ label: 'Import…', cls: 'ghost', onClick: async () => { await act('media/import'); setTimeout(() => pickMedia(onPick), 0); } }, { label: 'Cancel' }],
-      onOpen: (body) => body.addEventListener('click', (e) => { const b = e.target.closest('[data-pm]'); if (b) { closeDialog(); onPick(b.dataset.pm); } }),
+      wide: true,
+      body: '<div class="row"><input id="pmQ" placeholder="Search media…">' +
+        '<select id="pmF" class="sel" style="max-width:200px"><option value="*">All folders</option>' +
+        folders.map((f) => '<option value="' + esc(f) + '">' + esc(f) + '</option>').join('') + '<option value="">Unfiled</option></select></div>' +
+        '<div class="mediagrid pick-grid" id="pmGrid"></div>',
+      buttons: [{ label: 'Import…', cls: 'ghost left', onClick: async () => { await act('media/import'); setTimeout(() => pickMedia(onPick), 0); } }, { label: 'Cancel', cls: 'ghost' }],
+      onOpen: (body) => {
+        const grid = body.querySelector('#pmGrid');
+        const draw = () => {
+          const q = body.querySelector('#pmQ').value.trim().toLowerCase();
+          const f = body.querySelector('#pmF').value;
+          const list = st.media.filter((m) => (!q || m.toLowerCase().includes(q)) && (f === '*' || folderOf(m) === f));
+          grid.innerHTML = list.length ? list.map((m) => '<div class="mthumb" role="button" tabindex="0" data-pm="' + esc(m) + '" title="' + esc(m) + '">' +
+            '<div class="mthumb-pv">' + R.mediaHTML(m, { still: true, thumb: true }) + '<span class="mkind' + (R.isVideo(m) ? ' vid' : '') + '">' + (R.isVideo(m) ? 'VID' : 'IMG') + '</span></div>' +
+            '<div class="mthumb-info"><span class="mthumb-name">' + esc(m) + '</span></div></div>').join('')
+            : '<div class="empty" style="grid-column:1/-1">No media matches.</div>';
+          R.VideoThumbs.hydrate(grid);
+        };
+        body.querySelector('#pmQ').addEventListener('input', draw);
+        body.querySelector('#pmF').addEventListener('change', draw);
+        body.addEventListener('click', (e) => { const b = e.target.closest('[data-pm]'); if (b) { closeDialog(); onPick(b.dataset.pm); } });
+        body.addEventListener('keydown', (e) => { if (e.key === 'Enter') { const b = e.target.closest('[data-pm]'); if (b) { closeDialog(); onPick(b.dataset.pm); } } });
+        draw();
+      },
     });
   }
 
@@ -1237,14 +1372,21 @@
     else if (/^[1-9]$/.test(k) && sel) { const n = Number(k) - 1; if (n < slidesOf(findItem(sel)).length) act('live/go', { itemId: sel, slide: n }); }
   });
 
-  setInterval(() => {
-    $('clock').textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  let lastClock = '';
+  let lastTimer = '';
+  function tickClock() {
+    if (document.hidden) return;
+    const nowStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    if (nowStr !== lastClock) { lastClock = nowStr; $('clock').textContent = nowStr; }
     if (st) {
       const t = R.timerRemaining(st.timer);
-      $('timerVal').textContent = R.fmtDur(t);
+      const tStr = R.fmtDur(t);
+      if (tStr !== lastTimer) { lastTimer = tStr; $('timerVal').textContent = tStr; }
       $('timerVal').classList.toggle('over', t < 0);
     }
-  }, 250);
+  }
+  tickClock();
+  setInterval(tickClock, 500);
 
   // ---------- main render ----------
   function renderAll() {
@@ -1255,10 +1397,11 @@
     if (document.activeElement !== $('svcName')) $('svcName').value = st.service.name;
     $('dirty').hidden = !st.dirty;
     document.title = 'Lectern — ' + st.service.name + (st.dirty ? ' •' : '');
+    const rs = S.buildRenderState(st);
     renderOrder();
     renderGrid();
-    renderMonitors();
-    renderOutputs();
+    renderMonitors(rs);
+    renderOutputs(rs);
     renderSongs();
     renderMedia();
     renderInputs();
@@ -1267,6 +1410,21 @@
     $('chatUndo').title = st.claude && st.claude.canUndo ? 'Undo: ' + st.claude.canUndo : 'Nothing to undo';
     $('textLayoutBtn').disabled = !findItem(sel);
   }
+
+  let layoutRaf = 0;
+  window.addEventListener('lectern-layout', () => {
+    if (!st || layoutRaf) return;
+    layoutRaf = requestAnimationFrame(() => {
+      layoutRaf = 0;
+      const rs = S.buildRenderState(st);
+      renderMonitors(rs);
+      renderOutputs(rs);
+    });
+  });
+  document.addEventListener('visibilitychange', () => {
+    syncMonitorPause();
+    if (!document.hidden) tickClock();
+  });
 
   let lastLive = null;
   api.onState((s) => {

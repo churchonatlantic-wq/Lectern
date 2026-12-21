@@ -22,6 +22,8 @@ class OutputRunner {
     this.displayWin = null;
     this.status = { ndi: 'off', connections: 0, tally: '', error: null, display: null, fps: 0 };
     this.frames = 0;
+    this.targetFps = 30;
+    this.currentOsrFps = 0;
   }
 
   sourceName(cfg) {
@@ -36,23 +38,46 @@ class OutputRunner {
     if (changed(DISPLAY_KEYS)) this.restartDisplay();
   }
 
+  updateOsrFrameRate() {
+    if (!this.osr || this.osr.isDestroyed()) return;
+    // When nobody is receiving this NDI output, drop OSR capture to 2 fps to save CPU/GPU;
+    // restore full frame rate immediately when a receiver connects.
+    const want = (this.status.connections > 0 || process.env.LECTERN_CAPTURE) ? this.targetFps : Math.min(this.targetFps, 2);
+    if (want !== this.currentOsrFps) {
+      this.currentOsrFps = want;
+      this.osr.webContents.setFrameRate(want);
+      if (want === this.targetFps) this.osr.webContents.invalidate();
+    }
+  }
+
   async restartNdi() {
     await this.stopNdi();
     const cfg = this.cfg;
     if (!cfg.enabled || !cfg.ndi) { this.setStatus({ ndi: 'off', connections: 0, tally: '', error: null }); return; }
 
+    if (this.m.isNdiAvailable && !this.m.isNdiAvailable() && !process.env.LECTERN_CAPTURE) {
+      this.setStatus({ ndi: 'error', connections: 0, tally: '', error: this.m.ndiError?.() || 'NDI runtime not found.' });
+      return;
+    }
+
     const width = Math.max(320, Math.min(3840, cfg.width | 0));
     const height = Math.max(180, Math.min(2160, cfg.height | 0));
+    this.targetFps = Math.min(60, Math.ceil(parseFloat(cfg.fps) || 30));
+    this.currentOsrFps = 0;
+
     const sender = new NdiSender({
       name: this.sourceName(cfg), groups: cfg.groups || null, width, height, fps: cfg.fps,
       alpha: !!cfg.alpha, libPath: this.m.getSettings().ndiRuntimePath || undefined,
     });
     this.sender = sender;
     sender.on('status', (s) => {
+      const prevConn = this.status.connections;
       this.setStatus({ ndi: s.state, connections: s.connections || 0, tally: s.tally || '', error: s.error || null });
       if (s.state === 'error' && this.sender === sender && !process.env.LECTERN_CAPTURE) {
         // NDI unavailable: release the renderer, keep the error visible.
         this.destroyOsr();
+      } else if (this.sender === sender && (s.connections || 0) !== prevConn) {
+        this.updateOsrFrameRate();
       }
     });
 
@@ -64,7 +89,7 @@ class OutputRunner {
     this.osr = osr;
     osr.setContentSize(width, height);
     osr.webContents.setAudioMuted(!cfg.audio || !!cfg.display);
-    osr.webContents.setFrameRate(Math.min(60, Math.ceil(parseFloat(cfg.fps) || 30)));
+    this.updateOsrFrameRate();
     osr.webContents.on('paint', (_e, _dirty, image) => {
       if (!this.sender) return;
       let img = image;
@@ -83,6 +108,7 @@ class OutputRunner {
   destroyOsr() {
     if (this.osr && !this.osr.isDestroyed()) this.osr.destroy();
     this.osr = null;
+    this.currentOsrFps = 0;
   }
 
   async stopNdi() {
@@ -139,10 +165,12 @@ class OutputRunner {
 }
 
 class OutputManager {
-  constructor({ getOutputs, getSettings, onStatus }) {
+  constructor({ getOutputs, getSettings, onStatus, isNdiAvailable, ndiError }) {
     this.getOutputs = getOutputs;
     this.getSettings = getSettings;
     this._onStatus = onStatus;
+    this.isNdiAvailable = isNdiAvailable;
+    this.ndiError = ndiError;
     this.runners = [0, 1, 2, 3, 4, 5].map((i) => new OutputRunner(this, i));
     this.statusTimer = null;
     setInterval(() => {

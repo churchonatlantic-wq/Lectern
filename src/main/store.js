@@ -89,6 +89,16 @@ function defaults(bible) {
       songFolders: [],
       mediaFolders: [],
       mediaFolder: {},
+      gdrive: {
+        mode: 'folder',
+        folderPath: '',
+        lecternFolder: 'Lectern',
+        clientId: '',
+        clientSecret: '',
+        tokens: '',
+        accountEmail: '',
+        autoSyncLibrary: true,
+      },
     },
     outputs: defaultOutputs(),
     usage: [],
@@ -103,12 +113,22 @@ class Store {
     let saved = null;
     try { saved = JSON.parse(fs.readFileSync(this.file, 'utf8')); } catch { /* first run */ }
     const d = defaults(bible);
-    this.data = saved ? { ...d, ...saved, settings: { ...d.settings, ...saved.settings, theme: { ...d.settings.theme, ...(saved.settings || {}).theme } } } : d;
+    this.data = saved ? {
+      ...d, ...saved,
+      settings: {
+        ...d.settings, ...saved.settings,
+        theme: { ...d.settings.theme, ...(saved.settings || {}).theme },
+        gdrive: { ...d.settings.gdrive, ...((saved.settings || {}).gdrive || {}) },
+      },
+    } : d;
     if (!Array.isArray(this.data.outputs) || this.data.outputs.length !== 6) {
       const def = defaultOutputs();
       this.data.outputs = def.map((o, i) => ({ ...o, ...((saved && saved.outputs && saved.outputs[i]) || {}), id: i + 1 }));
     }
     this.timer = null;
+    this._mediaCache = null;
+    this._mediaMtime = -1;
+    this._mediaCheckedAt = 0;
     if (!saved) this.flush();
   }
   save() {
@@ -121,10 +141,22 @@ class Store {
     fs.writeFileSync(tmp, JSON.stringify(this.data, null, 1));
     fs.renameSync(tmp, this.file);
   }
+  invalidateMedia() {
+    this._mediaCache = null;
+    this._mediaMtime = -1;
+    this._mediaCheckedAt = 0;
+  }
   listMedia() {
+    const now = Date.now();
+    if (this._mediaCache && now - this._mediaCheckedAt < 2500) return this._mediaCache;
     try {
-      return fs.readdirSync(this.mediaDir).filter((f) => /\.(png|jpe?g|gif|webp|bmp|mp4|mov|m4v|webm|mkv)$/i.test(f)).sort();
-    } catch { return []; }
+      const st = fs.statSync(this.mediaDir);
+      this._mediaCheckedAt = now;
+      if (this._mediaCache && st.mtimeMs === this._mediaMtime) return this._mediaCache;
+      this._mediaMtime = st.mtimeMs;
+      this._mediaCache = fs.readdirSync(this.mediaDir).filter((f) => /\.(png|jpe?g|gif|webp|bmp|mp4|mov|m4v|webm|mkv)$/i.test(f)).sort();
+      return this._mediaCache;
+    } catch { return this._mediaCache || []; }
   }
 }
 

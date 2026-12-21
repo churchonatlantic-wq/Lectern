@@ -1,7 +1,8 @@
-const { app, BrowserWindow, ipcMain, dialog, protocol, net, screen, Menu, shell, session, safeStorage, clipboard, crashReporter } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, protocol, net, screen, Menu, shell, session, safeStorage, clipboard, crashReporter, nativeImage } = require('electron');
 const log = require('./log');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
 const { pathToFileURL } = require('url');
 const Slides = require('../common/slides');
 const bible = require('./bible');
@@ -13,6 +14,7 @@ const { InputManager } = require('./inputs');
 const { Bridge } = require('./bridge');
 const { Chat } = require('./chat');
 const pptx = require('./pptx');
+const { GoogleDriveManager, collectServiceMedia } = require('./gdrive');
 
 protocol.registerSchemesAsPrivileged([
   { scheme: 'lectern', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, bypassCSP: true } },
@@ -35,7 +37,7 @@ process.on('unhandledRejection', (e) => log.error('Unhandled promise rejection i
 app.on('render-process-gone', (_e, wc, details) => log.error('A window stopped (' + details.reason + ', exit code ' + details.exitCode + '): ' + (wc && !wc.isDestroyed() ? wc.getURL().replace(/^.*\/renderer\//, '') : 'unknown')));
 app.on('child-process-gone', (_e, details) => log.error('Helper process stopped: ' + details.type + ' (' + details.reason + ', exit code ' + details.exitCode + ')' + (details.name ? ' ' + details.name : '')));
 
-let store, outputs, remote, control, inputs, audioWin, bridge, chat;
+let store, outputs, remote, control, inputs, audioWin, bridge, chat, gdrive;
 const runtime = {
   live: { itemId: null, slide: 0 },
   layers: { slide: true, media: true, props: true, msg: false, stage: false },
@@ -45,20 +47,37 @@ const runtime = {
   status: { outputs: [], ndi: null, displays: [], remote: null, inputs: { sources: [], error: null, inputs: {} } },
   usageLogged: new Set(),
   dirty: false,
+  driveService: null,
 };
 
 function fullState() {
   const d = store.data;
+  const safeSettings = {
+    ...d.settings,
+    claudeKey: d.settings.claudeKey ? 'set' : '',
+    gdrive: d.settings.gdrive ? {
+      mode: d.settings.gdrive.mode || 'folder',
+      folderPath: d.settings.gdrive.folderPath || '',
+      lecternFolder: d.settings.gdrive.lecternFolder || 'Lectern',
+      clientId: d.settings.gdrive.clientId || '',
+      hasClientSecret: !!d.settings.gdrive.clientSecret,
+      accountEmail: d.settings.gdrive.accountEmail || '',
+      autoSyncLibrary: d.settings.gdrive.autoSyncLibrary !== false,
+    } : undefined,
+  };
   return {
     bibles: bible.list(),
-    library: d.library, service: d.service, servicePath: d.servicePath, settings: d.settings, outputs: d.outputs, usageCount: d.usage.length,
+    library: d.library, service: d.service, servicePath: d.servicePath, settings: safeSettings, outputs: d.outputs, usageCount: d.usage.length,
     live: runtime.live, layers: runtime.layers, message: runtime.message, stageMessage: runtime.stageMessage, timer: runtime.timer,
     status: runtime.status, media: store.listMedia(), dirty: runtime.dirty, platform: process.platform,
     claude: { hasKey: !!d.settings.claudeKey, mcpEnabled: d.settings.mcpEnabled !== false, canUndo: bridge ? bridge.canUndo() : null },
+    gdrive: gdrive ? gdrive.status() : null,
+    driveService: runtime.driveService,
   };
 }
 
 let broadcastQueued = false;
+let lastRenderKey = '';
 function broadcast() {
   if (broadcastQueued) return;
   broadcastQueued = true;
@@ -67,31 +86,41 @@ function broadcast() {
     const st = fullState();
     if (control && !control.isDestroyed()) control.webContents.send('state', st);
     const rs = Slides.buildRenderState(st);
-    outputs.broadcast('render', { rs, outputs: st.outputs });
+    const renderPayload = { rs, outputs: st.outputs };
+    const renderKey = JSON.stringify(renderPayload);
+    if (renderKey !== lastRenderKey) {
+      lastRenderKey = renderKey;
+      outputs.broadcast('render', renderPayload);
+    }
     sendAudioConfig();
   });
 }
 
-// ---------- audio window (NDI input audio) ----------
+// ---------- audio window (NDI input audio, created lazily only when needed) ----------
 function audioConfig() {
   const s = store.data.settings;
   return { device: s.audioDevice || '', inputs: (s.inputs || []).map((x) => ({ id: x.id, audio: !!x.audio, volume: x.volume == null ? 1 : x.volume })) };
 }
 let lastAudioCfg = '';
-function sendAudioConfig() {
-  const cfg = audioConfig();
-  const key = JSON.stringify(cfg);
-  if (key === lastAudioCfg || !audioWin || audioWin.isDestroyed()) return;
-  lastAudioCfg = key;
-  audioWin.webContents.send('audio/config', cfg);
-}
-function createAudioWindow() {
+function ensureAudioWindow() {
+  if (audioWin && !audioWin.isDestroyed()) return audioWin;
   audioWin = new BrowserWindow({
     show: false, width: 200, height: 100, skipTaskbar: true,
     webPreferences: { preload: path.join(__dirname, '..', 'preload', 'audio-preload.js'), contextIsolation: true, backgroundThrottling: false },
   });
   audioWin.loadFile(path.join(__dirname, '..', 'renderer', 'audio.html'));
   audioWin.webContents.on('render-process-gone', () => { lastAudioCfg = ''; setTimeout(() => { if (audioWin && !audioWin.isDestroyed()) audioWin.reload(); }, 1000); });
+  return audioWin;
+}
+function sendAudioConfig() {
+  const cfg = audioConfig();
+  const needsAudio = cfg.inputs.some((x) => x.audio);
+  if (!needsAudio && (!audioWin || audioWin.isDestroyed())) return;
+  if (needsAudio) ensureAudioWindow();
+  const key = JSON.stringify(cfg);
+  if (key === lastAudioCfg || !audioWin || audioWin.isDestroyed()) return;
+  lastAudioCfg = key;
+  audioWin.webContents.send('audio/config', cfg);
 }
 
 function changed({ persist = false, dirty = false } = {}) {
@@ -135,6 +164,28 @@ function step(dir) {
 function timerElapsed(t) { return t.accumulatedMs + (t.running ? Date.now() - t.startedAt : 0); }
 
 // ---------- service files ----------
+function buildServicePayload() {
+  // A service file is self-contained: it embeds the songs it uses.
+  const used = new Set(items().filter((i) => i.type === 'song').map((i) => i.songId));
+  const songs = store.data.library.songs.filter((s) => used.has(s.id));
+  return { format: 'lectern-service', version: 1, service: store.data.service, songs };
+}
+function applyLoadedService(j, { file = null, driveService = null } = {}) {
+  if (!j || j.format !== 'lectern-service') throw new Error('That file is not a Lectern service.');
+  const lib = store.data.library.songs;
+  for (const s of j.songs || []) {
+    const i = lib.findIndex((x) => x.id === s.id);
+    if (i >= 0) lib[i] = s; else lib.push(s);
+  }
+  store.data.service = j.service;
+  store.data.servicePath = file;
+  runtime.driveService = driveService;
+  runtime.live = { itemId: null, slide: 0 };
+  runtime.dirty = false;
+  runtime.usageLogged.clear();
+  if (file) app.addRecentDocument(file);
+  changed({ persist: true });
+}
 async function saveServiceAs() {
   const r = await dialog.showSaveDialog(control, {
     title: 'Save service', defaultPath: (store.data.service.name || 'Service') + '.lectern',
@@ -142,13 +193,11 @@ async function saveServiceAs() {
   });
   if (r.canceled || !r.filePath) return false;
   store.data.servicePath = r.filePath;
+  runtime.driveService = null;
   return writeService(r.filePath);
 }
 function writeService(file) {
-  // A service file is self-contained: it embeds the songs it uses.
-  const used = new Set(items().filter((i) => i.type === 'song').map((i) => i.songId));
-  const songs = store.data.library.songs.filter((s) => used.has(s.id));
-  fs.writeFileSync(file, JSON.stringify({ format: 'lectern-service', version: 1, service: store.data.service, songs }, null, 1));
+  fs.writeFileSync(file, JSON.stringify(buildServicePayload(), null, 1));
   runtime.dirty = false;
   store.save();
   return true;
@@ -170,19 +219,7 @@ async function openService(file) {
     file = r.filePaths[0];
   }
   const j = JSON.parse(fs.readFileSync(file, 'utf8'));
-  if (j.format !== 'lectern-service') throw new Error('That file is not a Lectern service.');
-  const lib = store.data.library.songs;
-  for (const s of j.songs || []) {
-    const i = lib.findIndex((x) => x.id === s.id);
-    if (i >= 0) lib[i] = s; else lib.push(s);
-  }
-  store.data.service = j.service;
-  store.data.servicePath = file;
-  runtime.live = { itemId: null, slide: 0 };
-  runtime.dirty = false;
-  runtime.usageLogged.clear();
-  app.addRecentDocument(file);
-  changed({ persist: true });
+  applyLoadedService(j, { file, driveService: null });
 }
 
 // ---------- media ----------
@@ -207,6 +244,7 @@ async function importMedia(paths) {
     fs.copyFileSync(f, path.join(store.mediaDir, name));
     added.push(name);
   }
+  store.invalidateMedia();
   changed();
   return added;
 }
@@ -310,6 +348,7 @@ async function importPowerPoint(file, mode, after) {
         fs.copyFileSync(src, path.join(store.mediaDir, name));
         slides.push(name);
       });
+      store.invalidateMedia();
       item = { type: 'deck', title: base, slides };
     } else {
       const src = await pptx.ensurePptx(file, tmp);
@@ -363,6 +402,7 @@ async function dispatch(type, p = {}) {
     case 'service/new':
       if (!(await confirmDiscard())) return false;
       d.service = { name: 'New Service', items: [] }; d.servicePath = null;
+      runtime.driveService = null;
       runtime.live = { itemId: null, slide: 0 }; runtime.dirty = false; runtime.usageLogged.clear();
       changed({ persist: true }); return true;
     case 'service/open': if (!(await confirmDiscard())) return false; await openService(p.file); return true;
@@ -390,7 +430,7 @@ async function dispatch(type, p = {}) {
     }
 
     case 'song/save': {
-      const s = { ...p.song };
+      const s = { ...p.song, updatedAt: Date.now() };
       if (!s.title || !s.title.trim()) throw new Error('A song needs a title.');
       if (!s.id) { s.id = uid(); d.library.songs.push(s); } else {
         const i = d.library.songs.findIndex((x) => x.id === s.id);
@@ -497,9 +537,9 @@ async function dispatch(type, p = {}) {
       const before = d.settings;
       d.settings = { ...before, ...p.patch, theme: { ...before.theme, ...(p.patch.theme || {}) }, prop: { ...before.prop, ...(p.patch.prop || {}) } };
       changed({ persist: true });
+      if ('ndiRuntimePath' in p.patch) { probeNdi(); await inputs.sync(); if (runtime.status.ndi && runtime.status.ndi.ok) inputs.startDiscovery(); }
       if ('ndiRuntimePath' in p.patch || 'ndiPrefix' in p.patch) await outputs.restartAllNdi();
       if ('remotePort' in p.patch || 'remotePin' in p.patch || 'remoteEnabled' in p.patch) startRemote();
-      if ('ndiRuntimePath' in p.patch) await inputs.sync();
       return true;
     }
 
@@ -509,9 +549,12 @@ async function dispatch(type, p = {}) {
       return added;
     }
     case 'media/remove': {
-      const f = path.join(store.mediaDir, path.basename(p.name));
+      const base = path.basename(p.name);
+      const f = path.join(store.mediaDir, base);
       if (fs.existsSync(f)) fs.unlinkSync(f);
-      if (d.settings.mediaFolder) delete d.settings.mediaFolder[path.basename(p.name)];
+      if (d.settings.mediaFolder) delete d.settings.mediaFolder[base];
+      store.invalidateMedia();
+      evictThumb(base);
       store.save();
       changed(); return true;
     }
@@ -552,7 +595,7 @@ async function dispatch(type, p = {}) {
       if (!name) throw new Error('A text preset needs a name.');
       let preset = list.find((x) => x.id === p.id) || list.find((x) => x.name.toLowerCase() === name.toLowerCase());
       if (!preset) { preset = { id: uid() }; list.push(preset); }
-      Object.assign(preset, { name, boxes: (p.layout && p.layout.boxes) || [] });
+      Object.assign(preset, { name, boxes: (p.layout && p.layout.boxes) || [], updatedAt: Date.now() });
       changed({ persist: true }); return preset.id;
     }
     case 'preset/delete': {
@@ -595,6 +638,121 @@ async function dispatch(type, p = {}) {
     case 'pptx/pick': return pickPowerPoint();
     case 'pptx/import': return importPowerPoint(p.path, p.mode, p.after);
 
+    // Google Drive (Folder sync + Direct OAuth)
+    case 'gdrive/status': return gdrive.status();
+    case 'gdrive/pickFolder': {
+      const r = await dialog.showOpenDialog(control, {
+        title: 'Choose Google Drive folder',
+        properties: ['openDirectory'],
+      });
+      if (r.canceled || !r.filePaths[0]) return null;
+      saveGdriveConfig({ mode: 'folder', folderPath: r.filePaths[0] });
+      changed({ persist: true });
+      return gdrive.status();
+    }
+    case 'gdrive/configure': {
+      const patch = {};
+      if (p.mode === 'folder' || p.mode === 'oauth') patch.mode = p.mode;
+      if (p.folderPath != null) patch.folderPath = String(p.folderPath).trim();
+      if (p.lecternFolder != null) patch.lecternFolder = String(p.lecternFolder).trim().replace(/[<>:"/\\|?*]+/g, '_') || 'Lectern';
+      if (p.clientId != null) patch.clientId = String(p.clientId).trim();
+      if (p.clientSecret != null && String(p.clientSecret).trim() !== '') patch.clientSecret = String(p.clientSecret).trim();
+      if (p.clearClientSecret) patch.clientSecret = '';
+      if (p.autoSyncLibrary != null) patch.autoSyncLibrary = !!p.autoSyncLibrary;
+      saveGdriveConfig(patch);
+      changed({ persist: true });
+      return gdrive.status();
+    }
+    case 'gdrive/signin': {
+      const res = await gdrive.signIn();
+      changed({ persist: true });
+      return res;
+    }
+    case 'gdrive/signout': {
+      gdrive.signOut();
+      changed({ persist: true });
+      return true;
+    }
+    case 'gdrive/listServices': return gdrive.listServices();
+    case 'gdrive/saveService': {
+      const svcName = String(p.name || d.service.name || 'Service').trim() || 'Service';
+      if (svcName !== d.service.name) d.service.name = svcName;
+      const referencedMedia = collectServiceMedia(d.service, d.settings);
+      const knownMod = !p.saveAsNew && runtime.driveService && runtime.driveService.name.replace(/\.lectern$/i, '') === svcName.replace(/\.lectern$/i, '')
+        ? runtime.driveService.modifiedTime : null;
+      const res = await gdrive.saveService({
+        serviceName: svcName,
+        payload: buildServicePayload(),
+        referencedMedia,
+        localMediaDir: store.mediaDir,
+        knownModifiedTime: knownMod,
+        force: !!p.force,
+      });
+      if (res.conflict) return res;
+      runtime.dirty = false;
+      runtime.driveService = { id: res.id, name: res.name, modifiedTime: res.modifiedTime };
+      let libSync = null;
+      if (d.settings.gdrive && d.settings.gdrive.autoSyncLibrary !== false) {
+        try { libSync = await dispatch('gdrive/syncLibrary'); } catch (e) { log.warn('Auto library sync after save failed: ' + e.message); }
+      }
+      changed({ persist: true });
+      return { ...res, libSync };
+    }
+    case 'gdrive/openService': {
+      if (!(await confirmDiscard())) return null;
+      const res = await gdrive.openService({ id: p.id, localMediaDir: store.mediaDir });
+      if (res.downloadedMedia.length) store.invalidateMedia();
+      applyLoadedService(res.data, { file: null, driveService: { id: res.id, name: res.name, modifiedTime: res.modifiedTime } });
+      let libSync = null;
+      if (d.settings.gdrive && d.settings.gdrive.autoSyncLibrary !== false) {
+        try { libSync = await dispatch('gdrive/syncLibrary'); } catch (e) { log.warn('Auto library sync after open failed: ' + e.message); }
+      }
+      return { name: res.name, downloadedMedia: res.downloadedMedia, missingMedia: res.missingMedia, libSync };
+    }
+    case 'gdrive/syncLibrary': {
+      const res = await gdrive.syncLibrary({
+        songs: d.library.songs,
+        songFolders: d.settings.songFolders,
+        mediaFolders: d.settings.mediaFolders,
+        mediaFolder: d.settings.mediaFolder,
+        textPresets: d.settings.textPresets,
+      });
+      d.library.songs = res.songs;
+      d.settings.songFolders = res.songFolders;
+      d.settings.mediaFolders = res.mediaFolders;
+      d.settings.mediaFolder = res.mediaFolder;
+      d.settings.textPresets = res.textPresets;
+      changed({ persist: true });
+      return { addedSongs: res.addedSongs, updatedSongs: res.updatedSongs, addedPresets: res.addedPresets, totalSongs: res.songs.length, totalPresets: res.textPresets.length };
+    }
+    case 'gdrive/browse': return gdrive.browse({ folderId: p.folderId || '', query: p.query || '' });
+    case 'gdrive/importFile': {
+      if (p.kind === 'service') return dispatch('gdrive/openService', { id: p.id });
+      const { filePath, cleanup } = await gdrive.materializeFile({ id: p.id, name: p.name });
+      try {
+        if (p.kind === 'image' || p.kind === 'video') {
+          const added = await importMedia([filePath]);
+          if (p.folder && added.length) await dispatch('folder/assign', { kind: 'media', items: added, folder: p.folder });
+          if (p.addToService && added[0]) {
+            const itemId = await dispatch('item/add', { item: { type: 'media', media: added[0] }, after: p.after });
+            return { kind: p.kind, media: added[0], itemId };
+          }
+          return { kind: p.kind, media: added[0] };
+        }
+        if (p.kind === 'song') {
+          const count = await importSongs([filePath]);
+          return { kind: 'song', count };
+        }
+        if (p.kind === 'pptx') {
+          const res = await importPowerPoint(filePath, p.pptxMode || 'text', p.after);
+          return { kind: 'pptx', ...res };
+        }
+        throw new Error('Unsupported file type for import: ' + (p.name || ''));
+      } finally {
+        cleanup();
+      }
+    }
+
     // Claude
     case 'claude/setKey': {
       const key = String(p.key || '').trim();
@@ -627,7 +785,7 @@ async function dispatch(type, p = {}) {
     case 'usage/export': return exportUsage();
     case 'usage/clear': d.usage = []; changed({ persist: true }); return true;
     case 'app/openExternal': if (/^https:\/\//.test(p.url)) shell.openExternal(p.url); return true;
-    case 'app/retryNdi': await outputs.restartAllNdi(); return true;
+    case 'app/retryNdi': probeNdi(); await outputs.restartAllNdi(); if (runtime.status.ndi && runtime.status.ndi.ok) inputs.startDiscovery(); broadcast(); return true;
     default: throw new Error('Unknown action ' + type);
   }
 }
@@ -656,6 +814,85 @@ function probeNdi() {
   }
 }
 
+// ---------- cached image thumbnails (320px wide) to avoid decoding full 4K images in the control UI ----------
+const thumbMem = new Map();
+let thumbDir = null;
+function thumbKey(name, stat) {
+  return crypto.createHash('sha1').update(name + '|' + stat.size + '|' + Math.floor(stat.mtimeMs)).digest('hex').slice(0, 16);
+}
+function evictThumb(name) {
+  for (const k of Array.from(thumbMem.keys())) if (k.startsWith(name + '|')) thumbMem.delete(k);
+}
+function getThumbBuffer(name) {
+  const src = path.join(store.mediaDir, name);
+  if (!fs.existsSync(src)) return null;
+  const stat = fs.statSync(src);
+  const memKey = name + '|' + stat.size + '|' + Math.floor(stat.mtimeMs);
+  if (thumbMem.has(memKey)) return thumbMem.get(memKey);
+  const file = thumbDir ? path.join(thumbDir, thumbKey(name, stat) + '.jpg') : null;
+  let buf = null;
+  if (file && fs.existsSync(file)) {
+    try { buf = fs.readFileSync(file); } catch { buf = null; }
+  }
+  if (!buf) {
+    try {
+      const img = nativeImage.createFromPath(src);
+      if (img && !img.isEmpty()) {
+        const sz = img.getSize();
+        const resized = sz.width > 320 ? img.resize({ width: 320, quality: 'good' }) : img;
+        buf = resized.toJPEG(80);
+        if (file && buf && buf.length) { try { fs.writeFileSync(file, buf); } catch { /* cache write optional */ } }
+      }
+    } catch { buf = null; }
+  }
+  if (buf && buf.length) {
+    if (thumbMem.size >= 200) thumbMem.delete(thumbMem.keys().next().value);
+    thumbMem.set(memKey, buf);
+    return buf;
+  }
+  return null;
+}
+
+// ---------- Google Drive encrypted config helpers ----------
+function encryptField(str) {
+  if (!str) return '';
+  if (!safeStorage.isEncryptionAvailable()) throw new Error('This computer cannot store credentials securely.');
+  return safeStorage.encryptString(String(str)).toString('base64');
+}
+function decryptField(enc) {
+  if (!enc) return '';
+  try { return safeStorage.isEncryptionAvailable() ? safeStorage.decryptString(Buffer.from(enc, 'base64')) : ''; } catch { return ''; }
+}
+function getGdriveConfig() {
+  const g = (store && store.data.settings.gdrive) || {};
+  let tokens = null;
+  if (g.tokens) {
+    try { tokens = JSON.parse(decryptField(g.tokens)); } catch { tokens = null; }
+  }
+  return {
+    mode: g.mode || 'folder',
+    folderPath: g.folderPath || '',
+    lecternFolder: g.lecternFolder || 'Lectern',
+    clientId: g.clientId || '',
+    clientSecret: decryptField(g.clientSecret),
+    tokens,
+    accountEmail: g.accountEmail || '',
+    autoSyncLibrary: g.autoSyncLibrary !== false,
+  };
+}
+function saveGdriveConfig(patch) {
+  const g = store.data.settings.gdrive = store.data.settings.gdrive || {};
+  if ('mode' in patch) g.mode = patch.mode;
+  if ('folderPath' in patch) g.folderPath = patch.folderPath;
+  if ('lecternFolder' in patch) g.lecternFolder = patch.lecternFolder;
+  if ('clientId' in patch) g.clientId = patch.clientId;
+  if ('clientSecret' in patch) g.clientSecret = patch.clientSecret ? encryptField(patch.clientSecret) : '';
+  if ('tokens' in patch) g.tokens = patch.tokens ? encryptField(JSON.stringify(patch.tokens)) : '';
+  if ('accountEmail' in patch) g.accountEmail = patch.accountEmail;
+  if ('autoSyncLibrary' in patch) g.autoSyncLibrary = !!patch.autoSyncLibrary;
+  store.save();
+}
+
 function buildMenu() {
   const isMac = process.platform === 'darwin';
   const send = (type, payload) => () => dispatch(type, payload).catch((e) => dialog.showErrorBox('Lectern', e.message));
@@ -667,6 +904,8 @@ function buildMenu() {
         { label: 'Open Service…', accelerator: 'CmdOrCtrl+O', click: send('service/open') },
         { label: 'Save Service', accelerator: 'CmdOrCtrl+S', click: send('service/save') },
         { label: 'Save Service As…', accelerator: 'CmdOrCtrl+Shift+S', click: send('service/saveAs') },
+        { type: 'separator' },
+        { label: 'Google Drive (Cloud Services & Files)…', accelerator: 'CmdOrCtrl+Shift+D', click: () => control && control.webContents.send('event', { type: 'gdrive/open' }) },
         { type: 'separator' },
         { label: 'Import Media…', accelerator: 'CmdOrCtrl+I', click: send('media/import') },
         { label: 'Import Songs (text)…', click: send('song/import') },
@@ -719,8 +958,8 @@ function buildMenu() {
 
 function createControl() {
   control = new BrowserWindow({
-    width: 1600, height: 960, minWidth: 1100, minHeight: 700, backgroundColor: '#0e1116', title: 'Lectern',
-    webPreferences: { preload: path.join(__dirname, '..', 'preload', 'control-preload.js'), contextIsolation: true, backgroundThrottling: false },
+    width: 1600, height: 960, minWidth: 1100, minHeight: 700, backgroundColor: '#0b0e13', title: 'Lectern',
+    webPreferences: { preload: path.join(__dirname, '..', 'preload', 'control-preload.js'), contextIsolation: true },
   });
   control.loadFile(path.join(__dirname, '..', 'renderer', 'control.html'));
   control.webContents.on('console-message', (_e, level, message, line, source) => {
@@ -741,15 +980,32 @@ function createControl() {
 }
 
 app.whenReady().then(async () => {
+  thumbDir = path.join(app.getPath('userData'), 'thumbs');
+  try { fs.mkdirSync(thumbDir, { recursive: true }); } catch { thumbDir = null; }
+
   protocol.handle('lectern', (req) => {
     const u = new URL(req.url);
-    if (u.hostname !== 'media') return new Response('Not found', { status: 404 });
     const name = path.basename(decodeURIComponent(u.pathname));
+    if (u.hostname === 'thumb') {
+      const buf = getThumbBuffer(name);
+      if (buf) return new Response(buf, { headers: { 'Content-Type': 'image/jpeg', 'Cache-Control': 'public, max-age=86400' } });
+      // Fall back to original image if thumbnail generation failed
+      const orig = path.join(store.mediaDir, name);
+      if (fs.existsSync(orig)) return net.fetch(pathToFileURL(orig).toString(), { headers: req.headers });
+      return new Response('Not found', { status: 404 });
+    }
+    if (u.hostname !== 'media') return new Response('Not found', { status: 404 });
     return net.fetch(pathToFileURL(path.join(store.mediaDir, name)).toString(), { headers: req.headers });
   });
 
   bible.init(path.join(app.getPath('userData'), 'bibles'));
   store = new Store(app.getPath('userData'), bible);
+  gdrive = new GoogleDriveManager({
+    getConfig: getGdriveConfig,
+    saveConfig: saveGdriveConfig,
+    openExternal: (url) => shell.openExternal(url),
+    log,
+  });
   runtime.timer.durationMs = (store.data.settings.timerMinutes || 35) * 60000;
   if (process.env.LECTERN_DISABLE_NDI) store.data.outputs.forEach((o) => { o.ndi = false; });
   probeNdi();
@@ -758,6 +1014,8 @@ app.whenReady().then(async () => {
     getOutputs: () => store.data.outputs,
     getSettings: () => store.data.settings,
     onStatus: (s) => { runtime.status.outputs = s; broadcast(); },
+    isNdiAvailable: () => !!(runtime.status.ndi && runtime.status.ndi.ok),
+    ndiError: () => (runtime.status.ndi && runtime.status.ndi.error) || 'NDI runtime not found.',
   });
   remote = new RemoteServer({ getState: () => ({ state: fullState(), slides: Slides }), dispatch });
 
@@ -812,9 +1070,8 @@ app.whenReady().then(async () => {
 
   buildMenu();
   createControl();
-  createAudioWindow();
   startBridge();
-  inputs.startDiscovery();
+  if (runtime.status.ndi && runtime.status.ndi.ok) inputs.startDiscovery();
   inputs.sync();
   refreshDisplays();
   screen.on('display-added', () => { refreshDisplays(); outputs.runners.forEach((r) => r.cfg && r.cfg.display && r.restartDisplay()); });

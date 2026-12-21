@@ -17,6 +17,7 @@
       <button class="btn ghost" data-act="service/new" title="New service (Ctrl+N)">New</button>
       <button class="btn ghost" data-act="service/open" title="Open service (Ctrl+O)">Open</button>
       <button class="btn ghost" data-act="service/save" title="Save service (Ctrl+S)">Save</button>
+      <button class="btn ghost drive-btn" id="openDrive" title="Google Drive — cloud services, files &amp; library sync (Ctrl+Shift+D)"><span class="drive-dot" id="driveDot"></span>Drive</button>
     </div>
     <div class="spacer"></div>
     <div class="clears" role="group" aria-label="Clear layers">
@@ -92,7 +93,8 @@
           <div class="tabpane" data-pane="media" hidden>
             <div class="row">
               <input id="mediaSearch" placeholder="Search media…" aria-label="Search media">
-              <button class="btn small primary" id="mediaImport" title="Import images or videos (Ctrl+I)">+ Import</button>
+              <button class="btn small primary" id="mediaImport" title="Import images or videos from this computer (Ctrl+I)">+ Import</button>
+              <button class="btn small ghost" id="mediaDriveImport" title="Browse and import files from Google Drive">Drive</button>
             </div>
             <div class="row media-bar">
               <select id="mediaFolderSel" class="sel folder-sel" aria-label="Media folder"></select>
@@ -219,5 +221,6 @@
 <script src="layout.js"></script>
 <script src="control.js"></script>
 <script src="editors.js"></script>
+<script src="gdrive-ui.js"></script>
 </body>
 </html>

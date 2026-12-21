@@ -89,6 +89,16 @@ function defaults(bible) {
       songFolders: [],
       mediaFolders: [],
       mediaFolder: {},
+      gdrive: {
+        mode: 'folder',
+        folderPath: '',
+        lecternFolder: 'Lectern',
+        clientId: '',
+        clientSecret: '',
+        tokens: '',
+        accountEmail: '',
+        autoSyncLibrary: true,
+      },
     },
     outputs: defaultOutputs(),
     usage: [],
@@ -103,7 +113,14 @@ class Store {
     let saved = null;
     try { saved = JSON.parse(fs.readFileSync(this.file, 'utf8')); } catch { /* first run */ }
     const d = defaults(bible);
-    this.data = saved ? { ...d, ...saved, settings: { ...d.settings, ...saved.settings, theme: { ...d.settings.theme, ...(saved.settings || {}).theme } } } : d;
+    this.data = saved ? {
+      ...d, ...saved,
+      settings: {
+        ...d.settings, ...saved.settings,
+        theme: { ...d.settings.theme, ...(saved.settings || {}).theme },
+        gdrive: { ...d.settings.gdrive, ...((saved.settings || {}).gdrive || {}) },
+      },
+    } : d;
     if (!Array.isArray(this.data.outputs) || this.data.outputs.length !== 6) {
       const def = defaultOutputs();
       this.data.outputs = def.map((o, i) => ({ ...o, ...((saved && saved.outputs && saved.outputs[i]) || {}), id: i + 1 }));

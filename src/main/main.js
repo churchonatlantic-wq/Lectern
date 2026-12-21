@@ -14,6 +14,7 @@ const { InputManager } = require('./inputs');
 const { Bridge } = require('./bridge');
 const { Chat } = require('./chat');
 const pptx = require('./pptx');
+const { GoogleDriveManager, collectServiceMedia } = require('./gdrive');
 
 protocol.registerSchemesAsPrivileged([
   { scheme: 'lectern', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, bypassCSP: true } },
@@ -36,7 +37,7 @@ process.on('unhandledRejection', (e) => log.error('Unhandled promise rejection i
 app.on('render-process-gone', (_e, wc, details) => log.error('A window stopped (' + details.reason + ', exit code ' + details.exitCode + '): ' + (wc && !wc.isDestroyed() ? wc.getURL().replace(/^.*\/renderer\//, '') : 'unknown')));
 app.on('child-process-gone', (_e, details) => log.error('Helper process stopped: ' + details.type + ' (' + details.reason + ', exit code ' + details.exitCode + ')' + (details.name ? ' ' + details.name : '')));
 
-let store, outputs, remote, control, inputs, audioWin, bridge, chat;
+let store, outputs, remote, control, inputs, audioWin, bridge, chat, gdrive;
 const runtime = {
   live: { itemId: null, slide: 0 },
   layers: { slide: true, media: true, props: true, msg: false, stage: false },
@@ -46,16 +47,32 @@ const runtime = {
   status: { outputs: [], ndi: null, displays: [], remote: null, inputs: { sources: [], error: null, inputs: {} } },
   usageLogged: new Set(),
   dirty: false,
+  driveService: null,
 };
 
 function fullState() {
   const d = store.data;
+  const safeSettings = {
+    ...d.settings,
+    claudeKey: d.settings.claudeKey ? 'set' : '',
+    gdrive: d.settings.gdrive ? {
+      mode: d.settings.gdrive.mode || 'folder',
+      folderPath: d.settings.gdrive.folderPath || '',
+      lecternFolder: d.settings.gdrive.lecternFolder || 'Lectern',
+      clientId: d.settings.gdrive.clientId || '',
+      hasClientSecret: !!d.settings.gdrive.clientSecret,
+      accountEmail: d.settings.gdrive.accountEmail || '',
+      autoSyncLibrary: d.settings.gdrive.autoSyncLibrary !== false,
+    } : undefined,
+  };
   return {
     bibles: bible.list(),
-    library: d.library, service: d.service, servicePath: d.servicePath, settings: d.settings, outputs: d.outputs, usageCount: d.usage.length,
+    library: d.library, service: d.service, servicePath: d.servicePath, settings: safeSettings, outputs: d.outputs, usageCount: d.usage.length,
     live: runtime.live, layers: runtime.layers, message: runtime.message, stageMessage: runtime.stageMessage, timer: runtime.timer,
     status: runtime.status, media: store.listMedia(), dirty: runtime.dirty, platform: process.platform,
     claude: { hasKey: !!d.settings.claudeKey, mcpEnabled: d.settings.mcpEnabled !== false, canUndo: bridge ? bridge.canUndo() : null },
+    gdrive: gdrive ? gdrive.status() : null,
+    driveService: runtime.driveService,
   };
 }
 
@@ -147,6 +164,28 @@ function step(dir) {
 function timerElapsed(t) { return t.accumulatedMs + (t.running ? Date.now() - t.startedAt : 0); }
 
 // ---------- service files ----------
+function buildServicePayload() {
+  // A service file is self-contained: it embeds the songs it uses.
+  const used = new Set(items().filter((i) => i.type === 'song').map((i) => i.songId));
+  const songs = store.data.library.songs.filter((s) => used.has(s.id));
+  return { format: 'lectern-service', version: 1, service: store.data.service, songs };
+}
+function applyLoadedService(j, { file = null, driveService = null } = {}) {
+  if (!j || j.format !== 'lectern-service') throw new Error('That file is not a Lectern service.');
+  const lib = store.data.library.songs;
+  for (const s of j.songs || []) {
+    const i = lib.findIndex((x) => x.id === s.id);
+    if (i >= 0) lib[i] = s; else lib.push(s);
+  }
+  store.data.service = j.service;
+  store.data.servicePath = file;
+  runtime.driveService = driveService;
+  runtime.live = { itemId: null, slide: 0 };
+  runtime.dirty = false;
+  runtime.usageLogged.clear();
+  if (file) app.addRecentDocument(file);
+  changed({ persist: true });
+}
 async function saveServiceAs() {
   const r = await dialog.showSaveDialog(control, {
     title: 'Save service', defaultPath: (store.data.service.name || 'Service') + '.lectern',
@@ -154,13 +193,11 @@ async function saveServiceAs() {
   });
   if (r.canceled || !r.filePath) return false;
   store.data.servicePath = r.filePath;
+  runtime.driveService = null;
   return writeService(r.filePath);
 }
 function writeService(file) {
-  // A service file is self-contained: it embeds the songs it uses.
-  const used = new Set(items().filter((i) => i.type === 'song').map((i) => i.songId));
-  const songs = store.data.library.songs.filter((s) => used.has(s.id));
-  fs.writeFileSync(file, JSON.stringify({ format: 'lectern-service', version: 1, service: store.data.service, songs }, null, 1));
+  fs.writeFileSync(file, JSON.stringify(buildServicePayload(), null, 1));
   runtime.dirty = false;
   store.save();
   return true;
@@ -182,19 +219,7 @@ async function openService(file) {
     file = r.filePaths[0];
   }
   const j = JSON.parse(fs.readFileSync(file, 'utf8'));
-  if (j.format !== 'lectern-service') throw new Error('That file is not a Lectern service.');
-  const lib = store.data.library.songs;
-  for (const s of j.songs || []) {
-    const i = lib.findIndex((x) => x.id === s.id);
-    if (i >= 0) lib[i] = s; else lib.push(s);
-  }
-  store.data.service = j.service;
-  store.data.servicePath = file;
-  runtime.live = { itemId: null, slide: 0 };
-  runtime.dirty = false;
-  runtime.usageLogged.clear();
-  app.addRecentDocument(file);
-  changed({ persist: true });
+  applyLoadedService(j, { file, driveService: null });
 }
 
 // ---------- media ----------
@@ -377,6 +402,7 @@ async function dispatch(type, p = {}) {
     case 'service/new':
       if (!(await confirmDiscard())) return false;
       d.service = { name: 'New Service', items: [] }; d.servicePath = null;
+      runtime.driveService = null;
       runtime.live = { itemId: null, slide: 0 }; runtime.dirty = false; runtime.usageLogged.clear();
       changed({ persist: true }); return true;
     case 'service/open': if (!(await confirmDiscard())) return false; await openService(p.file); return true;
@@ -404,7 +430,7 @@ async function dispatch(type, p = {}) {
     }
 
     case 'song/save': {
-      const s = { ...p.song };
+      const s = { ...p.song, updatedAt: Date.now() };
       if (!s.title || !s.title.trim()) throw new Error('A song needs a title.');
       if (!s.id) { s.id = uid(); d.library.songs.push(s); } else {
         const i = d.library.songs.findIndex((x) => x.id === s.id);
@@ -569,7 +595,7 @@ async function dispatch(type, p = {}) {
       if (!name) throw new Error('A text preset needs a name.');
       let preset = list.find((x) => x.id === p.id) || list.find((x) => x.name.toLowerCase() === name.toLowerCase());
       if (!preset) { preset = { id: uid() }; list.push(preset); }
-      Object.assign(preset, { name, boxes: (p.layout && p.layout.boxes) || [] });
+      Object.assign(preset, { name, boxes: (p.layout && p.layout.boxes) || [], updatedAt: Date.now() });
       changed({ persist: true }); return preset.id;
     }
     case 'preset/delete': {
@@ -611,6 +637,121 @@ async function dispatch(type, p = {}) {
     // PowerPoint
     case 'pptx/pick': return pickPowerPoint();
     case 'pptx/import': return importPowerPoint(p.path, p.mode, p.after);
+
+    // Google Drive (Folder sync + Direct OAuth)
+    case 'gdrive/status': return gdrive.status();
+    case 'gdrive/pickFolder': {
+      const r = await dialog.showOpenDialog(control, {
+        title: 'Choose Google Drive folder',
+        properties: ['openDirectory'],
+      });
+      if (r.canceled || !r.filePaths[0]) return null;
+      saveGdriveConfig({ mode: 'folder', folderPath: r.filePaths[0] });
+      changed({ persist: true });
+      return gdrive.status();
+    }
+    case 'gdrive/configure': {
+      const patch = {};
+      if (p.mode === 'folder' || p.mode === 'oauth') patch.mode = p.mode;
+      if (p.folderPath != null) patch.folderPath = String(p.folderPath).trim();
+      if (p.lecternFolder != null) patch.lecternFolder = String(p.lecternFolder).trim().replace(/[<>:"/\\|?*]+/g, '_') || 'Lectern';
+      if (p.clientId != null) patch.clientId = String(p.clientId).trim();
+      if (p.clientSecret != null && String(p.clientSecret).trim() !== '') patch.clientSecret = String(p.clientSecret).trim();
+      if (p.clearClientSecret) patch.clientSecret = '';
+      if (p.autoSyncLibrary != null) patch.autoSyncLibrary = !!p.autoSyncLibrary;
+      saveGdriveConfig(patch);
+      changed({ persist: true });
+      return gdrive.status();
+    }
+    case 'gdrive/signin': {
+      const res = await gdrive.signIn();
+      changed({ persist: true });
+      return res;
+    }
+    case 'gdrive/signout': {
+      gdrive.signOut();
+      changed({ persist: true });
+      return true;
+    }
+    case 'gdrive/listServices': return gdrive.listServices();
+    case 'gdrive/saveService': {
+      const svcName = String(p.name || d.service.name || 'Service').trim() || 'Service';
+      if (svcName !== d.service.name) d.service.name = svcName;
+      const referencedMedia = collectServiceMedia(d.service, d.settings);
+      const knownMod = !p.saveAsNew && runtime.driveService && runtime.driveService.name.replace(/\.lectern$/i, '') === svcName.replace(/\.lectern$/i, '')
+        ? runtime.driveService.modifiedTime : null;
+      const res = await gdrive.saveService({
+        serviceName: svcName,
+        payload: buildServicePayload(),
+        referencedMedia,
+        localMediaDir: store.mediaDir,
+        knownModifiedTime: knownMod,
+        force: !!p.force,
+      });
+      if (res.conflict) return res;
+      runtime.dirty = false;
+      runtime.driveService = { id: res.id, name: res.name, modifiedTime: res.modifiedTime };
+      let libSync = null;
+      if (d.settings.gdrive && d.settings.gdrive.autoSyncLibrary !== false) {
+        try { libSync = await dispatch('gdrive/syncLibrary'); } catch (e) { log.warn('Auto library sync after save failed: ' + e.message); }
+      }
+      changed({ persist: true });
+      return { ...res, libSync };
+    }
+    case 'gdrive/openService': {
+      if (!(await confirmDiscard())) return null;
+      const res = await gdrive.openService({ id: p.id, localMediaDir: store.mediaDir });
+      if (res.downloadedMedia.length) store.invalidateMedia();
+      applyLoadedService(res.data, { file: null, driveService: { id: res.id, name: res.name, modifiedTime: res.modifiedTime } });
+      let libSync = null;
+      if (d.settings.gdrive && d.settings.gdrive.autoSyncLibrary !== false) {
+        try { libSync = await dispatch('gdrive/syncLibrary'); } catch (e) { log.warn('Auto library sync after open failed: ' + e.message); }
+      }
+      return { name: res.name, downloadedMedia: res.downloadedMedia, missingMedia: res.missingMedia, libSync };
+    }
+    case 'gdrive/syncLibrary': {
+      const res = await gdrive.syncLibrary({
+        songs: d.library.songs,
+        songFolders: d.settings.songFolders,
+        mediaFolders: d.settings.mediaFolders,
+        mediaFolder: d.settings.mediaFolder,
+        textPresets: d.settings.textPresets,
+      });
+      d.library.songs = res.songs;
+      d.settings.songFolders = res.songFolders;
+      d.settings.mediaFolders = res.mediaFolders;
+      d.settings.mediaFolder = res.mediaFolder;
+      d.settings.textPresets = res.textPresets;
+      changed({ persist: true });
+      return { addedSongs: res.addedSongs, updatedSongs: res.updatedSongs, addedPresets: res.addedPresets, totalSongs: res.songs.length, totalPresets: res.textPresets.length };
+    }
+    case 'gdrive/browse': return gdrive.browse({ folderId: p.folderId || '', query: p.query || '' });
+    case 'gdrive/importFile': {
+      if (p.kind === 'service') return dispatch('gdrive/openService', { id: p.id });
+      const { filePath, cleanup } = await gdrive.materializeFile({ id: p.id, name: p.name });
+      try {
+        if (p.kind === 'image' || p.kind === 'video') {
+          const added = await importMedia([filePath]);
+          if (p.folder && added.length) await dispatch('folder/assign', { kind: 'media', items: added, folder: p.folder });
+          if (p.addToService && added[0]) {
+            const itemId = await dispatch('item/add', { item: { type: 'media', media: added[0] }, after: p.after });
+            return { kind: p.kind, media: added[0], itemId };
+          }
+          return { kind: p.kind, media: added[0] };
+        }
+        if (p.kind === 'song') {
+          const count = await importSongs([filePath]);
+          return { kind: 'song', count };
+        }
+        if (p.kind === 'pptx') {
+          const res = await importPowerPoint(filePath, p.pptxMode || 'text', p.after);
+          return { kind: 'pptx', ...res };
+        }
+        throw new Error('Unsupported file type for import: ' + (p.name || ''));
+      } finally {
+        cleanup();
+      }
+    }
 
     // Claude
     case 'claude/setKey': {
@@ -712,6 +853,46 @@ function getThumbBuffer(name) {
   return null;
 }
 
+// ---------- Google Drive encrypted config helpers ----------
+function encryptField(str) {
+  if (!str) return '';
+  if (!safeStorage.isEncryptionAvailable()) throw new Error('This computer cannot store credentials securely.');
+  return safeStorage.encryptString(String(str)).toString('base64');
+}
+function decryptField(enc) {
+  if (!enc) return '';
+  try { return safeStorage.isEncryptionAvailable() ? safeStorage.decryptString(Buffer.from(enc, 'base64')) : ''; } catch { return ''; }
+}
+function getGdriveConfig() {
+  const g = (store && store.data.settings.gdrive) || {};
+  let tokens = null;
+  if (g.tokens) {
+    try { tokens = JSON.parse(decryptField(g.tokens)); } catch { tokens = null; }
+  }
+  return {
+    mode: g.mode || 'folder',
+    folderPath: g.folderPath || '',
+    lecternFolder: g.lecternFolder || 'Lectern',
+    clientId: g.clientId || '',
+    clientSecret: decryptField(g.clientSecret),
+    tokens,
+    accountEmail: g.accountEmail || '',
+    autoSyncLibrary: g.autoSyncLibrary !== false,
+  };
+}
+function saveGdriveConfig(patch) {
+  const g = store.data.settings.gdrive = store.data.settings.gdrive || {};
+  if ('mode' in patch) g.mode = patch.mode;
+  if ('folderPath' in patch) g.folderPath = patch.folderPath;
+  if ('lecternFolder' in patch) g.lecternFolder = patch.lecternFolder;
+  if ('clientId' in patch) g.clientId = patch.clientId;
+  if ('clientSecret' in patch) g.clientSecret = patch.clientSecret ? encryptField(patch.clientSecret) : '';
+  if ('tokens' in patch) g.tokens = patch.tokens ? encryptField(JSON.stringify(patch.tokens)) : '';
+  if ('accountEmail' in patch) g.accountEmail = patch.accountEmail;
+  if ('autoSyncLibrary' in patch) g.autoSyncLibrary = !!patch.autoSyncLibrary;
+  store.save();
+}
+
 function buildMenu() {
   const isMac = process.platform === 'darwin';
   const send = (type, payload) => () => dispatch(type, payload).catch((e) => dialog.showErrorBox('Lectern', e.message));
@@ -723,6 +904,8 @@ function buildMenu() {
         { label: 'Open Service…', accelerator: 'CmdOrCtrl+O', click: send('service/open') },
         { label: 'Save Service', accelerator: 'CmdOrCtrl+S', click: send('service/save') },
         { label: 'Save Service As…', accelerator: 'CmdOrCtrl+Shift+S', click: send('service/saveAs') },
+        { type: 'separator' },
+        { label: 'Google Drive (Cloud Services & Files)…', accelerator: 'CmdOrCtrl+Shift+D', click: () => control && control.webContents.send('event', { type: 'gdrive/open' }) },
         { type: 'separator' },
         { label: 'Import Media…', accelerator: 'CmdOrCtrl+I', click: send('media/import') },
         { label: 'Import Songs (text)…', click: send('song/import') },
@@ -817,6 +1000,12 @@ app.whenReady().then(async () => {
 
   bible.init(path.join(app.getPath('userData'), 'bibles'));
   store = new Store(app.getPath('userData'), bible);
+  gdrive = new GoogleDriveManager({
+    getConfig: getGdriveConfig,
+    saveConfig: saveGdriveConfig,
+    openExternal: (url) => shell.openExternal(url),
+    log,
+  });
   runtime.timer.durationMs = (store.data.settings.timerMinutes || 35) * 60000;
   if (process.env.LECTERN_DISABLE_NDI) store.data.outputs.forEach((o) => { o.ndi = false; });
   probeNdi();

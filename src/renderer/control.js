@@ -1088,6 +1088,7 @@
       const last = $('chatLog').lastElementChild;
       if (last && last.classList.contains('step')) last.textContent = ev.text; else chatLine('step', ev.text);
     } else if (ev.type === 'pptx/import') importPowerPoint();
+    else if (ev.type === 'gdrive/open') window.LecternDrive && window.LecternDrive.open();
     else if (ev.type === 'layout/reset') window.LecternLayout.reset();
     else if (ev.type === 'toast') toast(ev.text);
   });
@@ -1286,6 +1287,10 @@
         '<small>Stored encrypted on this computer. Usage is billed to your Anthropic account. Get a key at console.anthropic.com.</small></label>' +
         (st.claude.hasKey ? '<div class="field"><span>&nbsp;</span><div class="row"><button class="btn small ghost" id="stKeyDel">Remove saved key</button></div></div>' : '') +
         '</div>' +
+        '<div class="section-title">Google Drive</div>' +
+        '<div class="row" style="justify-content:space-between;flex-wrap:wrap">' +
+        '<span class="hint">' + esc(st.gdrive && st.gdrive.connected ? 'Connected: ' + st.gdrive.label : 'Not connected. Sync services, media, songs, and presets between home and church.') + '</span>' +
+        '<button class="btn small" id="stGdrive">Manage Google Drive…</button></div>' +
         '<div class="section-title">CCLI usage</div>' +
         '<div class="row"><span class="hint">' + st.usageCount + ' song uses recorded.</span><button class="btn small" id="stExport">Export CSV…</button><button class="btn small ghost" id="stClear">Clear</button></div>',
       buttons: [{ label: 'Cancel', cls: 'ghost' }, {
@@ -1313,12 +1318,15 @@
         body.querySelector('#stMcpCopy').addEventListener('click', async () => { if (await act('claude/copyConfig')) toast('Setup copied. Paste it into the Claude app’s config file.'); });
         const del = body.querySelector('#stKeyDel');
         if (del) del.addEventListener('click', async () => { await act('claude/setKey', { key: '' }); toast('API key removed'); del.disabled = true; });
+        body.querySelector('#stGdrive').addEventListener('click', () => { closeDialog(); window.LecternDrive && window.LecternDrive.open('setup'); });
         body.querySelector('#stExport').addEventListener('click', () => act('usage/export'));
         body.querySelector('#stClear').addEventListener('click', () => act('usage/clear'));
       },
     });
   }
   $('openSettings').addEventListener('click', openSettings);
+  $('openDrive').addEventListener('click', () => window.LecternDrive && window.LecternDrive.open());
+  $('mediaDriveImport').addEventListener('click', () => window.LecternDrive && window.LecternDrive.open('browse'));
 
   // Audio output devices (Dante Via shows up here like any other sound device).
   async function fillAudioDevices(select, current) {
@@ -1397,6 +1405,11 @@
     if (document.activeElement !== $('svcName')) $('svcName').value = st.service.name;
     $('dirty').hidden = !st.dirty;
     document.title = 'Lectern — ' + st.service.name + (st.dirty ? ' •' : '');
+    const gdConnected = !!(st.gdrive && st.gdrive.connected);
+    $('openDrive').classList.toggle('connected', gdConnected);
+    $('openDrive').title = gdConnected
+      ? 'Google Drive connected: ' + st.gdrive.label + ' (Ctrl+Shift+D)'
+      : 'Connect Google Drive to sync services, media & songs (Ctrl+Shift+D)';
     const rs = S.buildRenderState(st);
     renderOrder();
     renderGrid();
